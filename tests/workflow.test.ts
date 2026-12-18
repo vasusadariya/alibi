@@ -170,8 +170,8 @@ test('a restart reconciles a merge GitHub completed before the ledger recorded i
 test('a killed Omega process resumes after a persisted fake GitHub merge', async t => {
   const f = fakeItem(t);
   const fixture = fileURLToPath(new URL('./crash-fixture.ts', import.meta.url));
-  const child = spawnSync(process.execPath, ['--experimental-strip-types', fixture, f.root], {
-    env: childEnv(), encoding: 'utf8', timeout: 15_000,
+  const child = spawnSync(process.execPath, ['--experimental-strip-types', fixture], {
+    cwd: f.root, env: childEnv(), encoding: 'utf8', timeout: 15_000,
   });
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   assert.equal(readFileSync(join(f.root, 'fake-github-merge'), 'utf8'), fixSha);
