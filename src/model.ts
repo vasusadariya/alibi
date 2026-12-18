@@ -3,12 +3,13 @@ import { z } from 'zod';
 
 export const issueSchema = z.object({
   key: z.string().min(1), rule: z.string().min(1), file: z.string().min(1),
-  line: z.number().int().positive().nullable(), message: z.string().min(1),
+  line: z.number().int().positive().nullable(), column: z.number().int().nonnegative().optional(), message: z.string().min(1),
 });
 export const planSchema = z.object({
   itemId: z.string().regex(/^[0-9a-f]{16}$/), issueKey: z.string().min(1), rule: z.string().min(1),
   file: z.string().min(1), line: z.number().int().positive(), functionName: z.string().min(1),
   risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1), message: z.string().min(1).optional(),
+  functionId: z.string().min(1).optional(), findings: z.array(issueSchema).min(1).optional(),
 });
 export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
 export const verdictSchema = z.object({
@@ -36,4 +37,4 @@ export const nightBranch = (date: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid run date');
   return `branch-night-${date}`;
 };
-export const itemBranch = (plan: Plan) => `alibi/${plan.itemId}`;
+export const itemBranch = (plan: Plan, date?: string) => `alibi/${date ? `${nightBranch(date).slice('branch-night-'.length)}-` : ''}${plan.itemId}`;

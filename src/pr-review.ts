@@ -9,8 +9,11 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
   const plain = (value: string) => evidence(value, clean);
   const literal = (value: string) => plain(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/([\\`*_{}\[\]@])/g, '\\$1');
-  const issue = new URL('https://sonarcloud.io/project/issues');
-  issue.search = new URLSearchParams({ id: project, branch, issues: plan.issueKey, open: plan.issueKey }).toString();
+  const link = (key: string) => {
+    const issue = new URL('https://sonarcloud.io/project/issues');
+    issue.search = new URLSearchParams({ id: project, branch, issues: key, open: key }).toString();
+    return `[SonarQube issue](${issue.href})`;
+  };
   const analysis = item.gateResult && new URL('https://sonarcloud.io/api/qualitygates/project_status');
   if (analysis && item.gateResult) analysis.searchParams.set('analysisId', item.gateResult.analysisId);
   const [preserve, legacyMessage] = plan.preserve.split(' SonarQube finding: ');
@@ -26,7 +29,8 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
       `**Witness:** ${witness ? literal(witness.detail.replace(/(\d+ of \d+) caught/, '$1 breaks caught')) : 'Not recorded'}`,
       `**Reworks:** ${item.reworks}`, '',
       '**Checks run**', ...checks.map(check => `- ${literal(check.name)}: ${check.ok ? 'passed' : 'failed'} — ${literal(check.detail)}`),
-      '', `[SonarQube issue](${issue.href})`,
+      '', ...(plan.findings?.map(issue => `- ${link(issue.key)}: ${literal(plan.file)}:${issue.line} — ${literal(issue.message)}`)
+        ?? [link(plan.issueKey)]),
       analysis ? `[Exact SonarQube analysis gate](${analysis.href}): **${item.gateResult?.ok ? 'OK' : 'ERROR'}**` : 'Exact SonarQube analysis pending.',
       item.gateResult?.ok === false ? literal(item.gateResult.detail) : '',
     ].join('\n'),

@@ -10,7 +10,7 @@ const swaps = new Map([
   ['<', '>='], ['>=', '<'], ['>', '<='], ['<=', '>'],
 ]);
 export type Mutant = { start: number; end: number; replacement: string; label: string };
-export type Inspection = { name: string; mutants: Mutant[]; source: string; reason?: string };
+export type Inspection = { name: string; identity?: string; mutants: Mutant[]; source: string; reason?: string };
 
 function functionBody(node: ts.Node): node is ts.FunctionLikeDeclaration & { body: ts.Node } {
   return ts.isFunctionLike(node) && 'body' in node && Boolean(node.body);
@@ -23,13 +23,16 @@ function nameOf(node: ts.FunctionLikeDeclaration, file: ts.SourceFile): string {
     return parent.name.getText(file);
   }
   if (ts.isConstructorDeclaration(node) && ts.isClassLike(parent)) return `${parent.name?.text ?? '<class>'}.constructor`;
-  return `<anonymous:${file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1}>`;
+  return '<anonymous>';
 }
 
-function containingFunction(file: ts.SourceFile, line: number) {
+function containingFunction(file: ts.SourceFile, line: number, column?: number) {
   let found: (ts.FunctionLikeDeclaration & { body: ts.Node }) | undefined;
-  const start = file.getPositionOfLineAndCharacter(line - 1, 0);
-  const end = file.getLineStarts()[line] ?? file.end;
+  const lineStart = file.getPositionOfLineAndCharacter(line - 1, 0);
+  const lineEnd = file.getLineStarts()[line] ?? file.end;
+  const exact = column !== undefined && lineStart + column < lineEnd;
+  const start = exact ? lineStart + column : lineStart;
+  const end = exact ? start + 1 : lineEnd;
   function visit(node: ts.Node): void {
     if (node.getStart(file) >= end || node.end <= start) return;
     if (functionBody(node)) found = node;
@@ -73,7 +76,7 @@ export function sourcePath(root: string, file: string): string {
   return path;
 }
 
-export function inspect(root: string, issue: Pick<Issue, 'file' | 'line'> & { functionName?: string }): Inspection {
+export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'column'> & { functionName?: string; functionId?: string }): Inspection {
   const skipped = (reason: string): Inspection => ({ name: '—', mutants: [], source: '', reason });
   if (!issue.line) return skipped('Issue has no source line');
   if (!/\.ts$/i.test(issue.file)) return skipped('Only .ts source files are supported in v1');
@@ -87,8 +90,10 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line'> & { fu
     return skipped('Generated file');
   }
   const file = ts.createSourceFile(issue.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  let fn = issue.line <= file.getLineStarts().length ? containingFunction(file, issue.line) : undefined;
-  if (issue.functionName) {
+  let fn = issue.line <= file.getLineStarts().length ? containingFunction(file, issue.line, issue.column) : undefined;
+  const index = functionIndex(file);
+  if (issue.functionId) fn = index.get(issue.functionId);
+  else if (issue.functionName) {
     const matches: NonNullable<typeof fn>[] = [];
     const expected = issue.functionName;
     function visit(node: ts.Node): void {
@@ -100,36 +105,46 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line'> & { fu
   }
   if (!fn) return skipped('No matching TypeScript function');
   const mutants = candidates(fn.body, file);
-  return { name: nameOf(fn, file), mutants, source, reason: mutants.length < 3 ? 'Fewer than 3 possible mutants' : undefined };
+  return { name: nameOf(fn, file), identity: indexKey(index, fn), mutants, source: fn.getText(file),
+    reason: mutants.length < 3 ? 'Fewer than 3 possible mutants' : undefined };
 }
 
-export function makePlan(issue: Issue, inspection: Inspection): Plan {
-  return planSchema.parse({ itemId: itemId(issue.rule, issue.file, inspection.name), issueKey: issue.key,
+export function makePlan(issue: Issue, inspection: Inspection, findings = [issue]): Plan {
+  return planSchema.parse({ itemId: itemId(issue.rule, issue.file, inspection.identity ?? inspection.name), issueKey: issue.key,
+    functionId: inspection.identity, findings,
     rule: issue.rule, file: issue.file, line: issue.line, functionName: inspection.name,
     risk: 'medium', preserve: 'Preserve observable behavior of the flagged function on the old code.', message: issue.message });
 }
 
 type Fn = ts.FunctionLikeDeclaration & { body: ts.Node };
 
-// Source lines identify the original issue only; lexical context identifies functions after edits.
+function indexKey(index: Map<string, Fn>, fn: Fn): string | undefined {
+  return [...index].find(([, node]) => node === fn)?.[0];
+}
+
+function functionSlot(node: Fn, file: ts.SourceFile): string {
+  const name = nameOf(node, file);
+  if (name !== '<anonymous>') return `${node.kind}:${name}`;
+  const parent = node.parent;
+  return ts.isCallExpression(parent)
+    ? `callback:${parent.expression.getText(file).replace(/\s+/g, '')}:${parent.arguments.findIndex(arg => arg === node)}`
+    : `anonymous:${parent.kind}`;
+}
+
+// Source lines locate findings; lexical scope and sibling slots identify functions.
 function functionIndex(file: ts.SourceFile): Map<string, Fn> {
   const index = new Map<string, Fn>();
   const occurrences = new Map<string, number>();
   function visit(node: ts.Node, scope: string): void {
     if (functionBody(node)) {
-      let name = nameOf(node, file);
-      if (name.startsWith('<anonymous:')) {
-        const parent = node.parent;
-        name = ts.isCallExpression(parent)
-          ? `<callback:${parent.expression.getText(file)}:${parent.arguments.findIndex(arg => arg === node)}>`
-          : `<anonymous kind=${parent.kind}>`;
-      }
-      const member = ts.isClassLike(node.parent) ? node.parent.name?.text : undefined;
-      const prefix = JSON.stringify([scope, member, name]);
+      const prefix = `${scope}/${JSON.stringify(functionSlot(node, file))}`;
       const ordinal = occurrences.get(prefix) ?? 0;
       occurrences.set(prefix, ordinal + 1);
       scope = `${prefix}:${ordinal}`;
       index.set(scope, node);
+    }
+    if (ts.isClassLike(node) || ts.isModuleDeclaration(node)) {
+      scope = `${scope}/${node.kind}:${node.name?.getText(file) ?? '<anonymous>'}`;
     }
     ts.forEachChild(node, child => visit(child, scope));
   }
@@ -141,12 +156,12 @@ export function refactoredMutants(plan: Plan, original: string, updated: string)
   const parse = (source: string) => ts.createSourceFile(plan.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const before = parse(original);
   const after = parse(updated);
-  const originalFn = containingFunction(before, plan.line);
   const old = functionIndex(before);
+  const originalFn = plan.functionId ? old.get(plan.functionId) : containingFunction(before, plan.line);
   let originalMatch: Fn | undefined;
   const current = functionIndex(after);
   if (originalFn) {
-    const key = [...old].find(([, node]) => node === originalFn)?.[0];
+    const key = indexKey(old, originalFn);
     const relocated = [...current.values()].filter(node => node.getText(after) === originalFn.getText(before));
     originalMatch = relocated.length === 1 ? relocated[0] : key !== undefined ? current.get(key) : undefined;
   }

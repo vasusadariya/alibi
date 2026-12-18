@@ -1,71 +1,57 @@
+import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Checks } from './checks.ts';
-import { readConfig, redact } from './config.ts';
+import { present, readConfig, redactEnv } from './config.ts';
+import type { Config } from './config.ts';
+import { deleteJobBranch } from './git.ts';
 import { GitHub } from './github.ts';
-import { Trees } from './git.ts';
-import { operations } from './item-operations.ts';
+import { omegaCrew, explainRejection } from './crew.ts';
+import type { Job } from './jobs.ts';
 import { Ledger } from './ledger.ts';
 import type { Item } from './ledger.ts';
 import { checkTestLock, claimLock } from './lock.ts';
 import { createLog, message } from './log.ts';
 import type { Clean, Emit } from './log.ts';
-import { Machine } from './machine.ts';
-import { itemId, terminal } from './model.ts';
-import type { Issue } from './model.ts';
-import { inspect, makePlan, UnsafeSourcePath } from './mutate.ts';
-import { NightRun, localDate } from './night.ts';
-import { Sonar } from './sonar.ts';
-import { runOne } from './workflow.ts';
+import { terminal } from './model.ts';
+import { localDate } from './night.ts';
+import { nightOptions, realClock } from './night-control.ts';
+import type { NightOptions } from './night-control.ts';
+import { finishNight } from './report.ts';
+import { runtime } from './runtime.ts';
+import { launchWorker, supervise } from './supervisor.ts';
 
-function describe(root: string, issue: Issue) {
-  try { return inspect(root, issue); }
-  catch (error) {
-    const reason = error instanceof UnsafeSourcePath ? error.message
-      : (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'Source file not found' : undefined;
-    if (reason) return { name: '—', mutants: [], reason, source: '' };
-    throw error;
-  }
+function list(jobs: Job[], clean: Clean): void {
+  console.table(jobs.map(({ id, findings, info }) => ({ job: id, issues: clean(findings.map(issue => issue.key).join(', ')),
+    rule: clean(findings[0].rule), file: clean(findings[0].file), function: clean(info.name),
+    mutants: info.mutants.length, v1: clean(info.reason ?? 'yes') })));
 }
 
-function list(root: string, issues: Issue[], clean: Clean): void {
-  console.table(issues.map(issue => {
-    const info = describe(root, issue);
-    return { key: clean(issue.key), rule: clean(issue.rule), file: clean(issue.file), line: issue.line ?? '—',
-      function: clean(info.name), mutants: info.mutants.length, v1: clean(info.reason ?? 'yes') };
-  }));
-}
-
-async function select(key: string, ledger: Ledger, night: NightRun, emit: Emit): Promise<Item | undefined> {
-  const { root, sha } = await night.checkout('item');
-  const issue = (await night.issues()).find(row => row.key === key);
-  if (!issue) throw new Error('Issue key is not open on the saved night branch; run npm run issues');
-  const info = describe(root, issue);
-  const id = itemId(issue.rule, issue.file, info.name === '—' ? `issue:${key}` : info.name);
-  const existing = ledger.item(id);
-  if (existing) {
-    emit('already recorded', { item: id, detail: existing.status });
-    return terminal(existing.status) ? undefined : existing;
-  }
-  if (info.reason) {
-    ledger.save({ id, issueKey: key, status: 'skipped', step: 'close', reworks: 0, reason: info.reason });
-    ledger.event(id, 'skip', { reason: info.reason });
-    emit('skipped', { item: id, detail: info.reason });
+function select(key: string, ledger: Ledger, date: string, sha: string, jobs: Job[], emit: Emit): Item | undefined {
+  const job = jobs.find(row => row.findings.some(issue => issue.key === key));
+  if (!job) throw new Error('Issue key is not open on this night branch; run npm run issues');
+  if (ledger.legacyItems(date).some(item => job.findings.some(issue => item.issueKey === issue.key))) {
+    emit('already recorded', { item: job.id, detail: 'Historical Slice 1 job; not replayed' });
     return;
   }
-  const plan = makePlan(issue, info);
-  const item: Item = { id: plan.itemId, issueKey: key, status: 'queued', step: 'prepare', reworks: 0, base: sha, plan };
+  const existing = ledger.item(job.id, date);
+  if (existing) return terminal(existing.status) ? undefined : existing;
+  const item: Item = { id: job.id, date, issueKey: key, issueKeys: job.findings.map(issue => issue.key),
+    status: job.plan ? 'queued' : 'skipped', step: job.plan ? 'prepare' : 'close', reworks: 0, base: sha, plan: job.plan,
+    reason: job.info.reason };
   ledger.save(item);
-  ledger.event(id, 'handoff', { plan });
-  emit('handoff', { item: id, plan });
-  return item;
+  const event = job.plan ? 'handoff' : 'skipped';
+  const data = { item: job.id, plan: job.plan, detail: job.info.reason };
+  ledger.event(job.id, event, data);
+  emit(event, data);
+  return job.plan ? item : undefined;
 }
 
 async function main(argv: string[], clean: Clean): Promise<void> {
   const [name, argument, extra] = argv;
-  if (extra || (name === 'issues' ? argument !== undefined && argument !== '--new' : name !== 'item' || !argument)) {
-    throw new Error('Usage: npm run issues [-- --new] | npm run item -- <issueKey>');
+  const options = name === 'night' ? nightOptions(argv.slice(1)) : undefined;
+  if (!options && (extra || (name === 'issues' ? argument !== undefined && argument !== '--new' : name !== 'item' || !argument))) {
+    throw new Error('Usage: npm run night [-- --hours N --max-items N] | npm run issues [-- --new] | npm run item -- <issueKey>');
   }
   const home = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
   const config = readConfig(home);
@@ -74,51 +60,93 @@ async function main(argv: string[], clean: Clean): Promise<void> {
   const ledgerPath = join(folder, 'ledger.sqlite');
   const release = claimLock(ledgerPath, join(folder, 'run.lock'));
   try {
-    checkTestLock(join(folder, 'test.lock'));
-    const ledger = new Ledger(ledgerPath, clean);
+    const unlockCrew = options ? undefined : claimLock(ledgerPath, join(folder, 'crew.lock'));
     try {
-      ledger.bind(config.target, config.project, config.database);
-      await execute(name, argument, config, ledger, folder, clean);
-    } finally { ledger.close(); }
+      if (!options) checkTestLock(join(folder, 'test.lock'));
+      const ledger = new Ledger(ledgerPath, clean);
+      try {
+        ledger.bind(config.target, config.project, config.database);
+        if (options) await overnight(config, ledger, folder, options);
+        else await execute(name, argument, config, ledger, folder);
+      } finally { ledger.close(); }
+    } finally { unlockCrew?.(); }
   } finally { release(); }
 }
 
-async function execute(name: string, argument: string | undefined, config: ReturnType<typeof readConfig>,
-  ledger: Ledger, folder: string, clean: Clean): Promise<void> {
-  const { date } = ledger.night(localDate(), name === 'issues' && argument === '--new');
-  const emit = createLog(config.home, date, clean);
-  const known = name === 'item' ? ledger.byIssue(argument!) : undefined;
-  if (known && terminal(known.status)) {
-    emit('already terminal', { item: known.id, detail: known.status });
+async function execute(name: string, argument: string | undefined, config: Config, ledger: Ledger, folder: string): Promise<void> {
+  const saved = ledger.unfinished();
+  if (saved && name === 'item') throw new Error('Resume the unfinished overnight run with npm run night');
+  const date = name === 'issues' && argument === '--new' ? localDate() : saved?.date ?? localDate();
+  const emit = createLog(config.home, date, ledger.clean);
+  ledger.eventDate = date;
+  const known = name === 'item' ? ledger.byIssue(argument!, date) : undefined;
+  const legacy = name === 'item' && ledger.legacyNight()?.date === date ? ledger.byIssue(argument!) : undefined;
+  if (legacy || (known && terminal(known.status))) {
+    emit('already recorded', { item: (legacy ?? known)?.id, detail: 'Historical or terminal job; not replayed' });
     return;
   }
-  const github = new GitHub(config.target);
-  const trees = new Trees(config);
-  const checks = new Checks(config, clean);
-  const sonar = new Sonar(config);
-  const lcov = (id: string) => join(folder, `${id}.lcov`);
-  const night = new NightRun(date, { ledger, trees, checks, sonar, emit, lcov: join(folder, 'night.lcov') });
+  const ports = runtime(config, ledger, folder, date, emit);
   try {
-    if (name === 'issues') {
-      const { root } = await night.checkout('list');
-      list(root, await night.issues(), clean);
-      return;
+    if (name === 'issues') { list((await ports.snapshot('list')).jobs, ledger.clean); return; }
+    let item = known;
+    if (!item) {
+      const { sha, jobs } = await ports.snapshot('item');
+      item = select(argument!, ledger, date, sha, jobs, emit);
     }
-    const item = known ?? await select(argument!, ledger, night, emit);
     if (!item) return;
-    if (known || item.step !== 'prepare') emit('resume', { item: item.id, step: item.step, reworks: item.reworks });
-    const ops = operations({ trees, checks, sonar, github, project: config.project, night: night.branch,
-      lcov, clean, refresh: key => night.refresh(key) });
-    await runOne(join(folder, 'omega.sqlite'), new Machine(ledger, ops, item, night.branch, emit));
+    await manualItem(ports, item, ledger, folder, emit, date);
   } catch (error) {
     emit('run-error', { detail: message(error) });
     throw error;
   }
 }
 
-const clean = (text: string) => redact(text, [process.env.SONAR_TOKEN ?? '', process.env.TEST_DATABASE_URL ?? '',
-  process.env.GH_TOKEN ?? '', process.env.GITHUB_TOKEN ?? '']);
-main(process.argv.slice(2), clean).catch(error => {
-  console.error(clean(message(error)));
+async function manualItem(ports: ReturnType<typeof runtime>, item: Item, ledger: Ledger, folder: string, emit: Emit, date: string) {
+  if (item.step !== 'prepare') emit('resume', { item: item.id, step: item.step, reworks: item.reworks });
+  const ask = omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL);
+  await ports.execute(item, { explain: verdict => explainRejection(verdict, ask, `${date}:${item.id}:${verdict.stage}:${item.reworks}`,
+    ledger.clean, (event, data) => { ledger.event(item.id, event, data); emit(event, { item: item.id, ...data }); }) });
+}
+
+async function overnight(config: Config, ledger: Ledger, folder: string, options: NightOptions): Promise<void> {
+  const github = new GitHub(config.target);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  const stopping = () => controller.signal.aborted;
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  const awake = process.platform === 'darwin' ? spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }) : undefined;
+  awake?.on('error', () => console.error('Could not start caffeinate; keep this machine awake during the run'));
+  const file = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './night-worker.ts' : './night-worker.js', import.meta.url));
+  const emit = (date: string) => createLog(config.home, date, ledger.clean);
+  try {
+    await waitForCrew(folder, stopping);
+    await supervise(ledger, localDate(), options, {
+      clock: realClock, emit, stop: stopping,
+      work: run => launchWorker(file, run, controller.signal),
+      finish: run => finishNight(config.home, ledger, run, {
+        draft: (branch, review) => github.nightDraft(branch, review), readPR: number => github.view(number),
+        deleteBranch: (branch, sha) => deleteJobBranch(config.target, branch, sha),
+      }, emit(run.date), Date.now()),
+    });
+  } finally { awake?.kill(); process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+}
+
+async function waitForCrew(folder: string, stopping: () => boolean): Promise<void> {
+  // A surviving worker notices that it lost the run lock at its next safe boundary.
+  while (!stopping()) {
+    try {
+      const release = claimLock(join(folder, 'ledger.sqlite'), join(folder, 'crew.lock'));
+      release();
+      return;
+    } catch (error) {
+      if (!message(error).startsWith('Alibi is already running')) throw error;
+      await realClock.sleep(1000);
+    }
+  }
+}
+
+main(process.argv.slice(2), redactEnv).catch(error => {
+  console.error(redactEnv(message(error)));
   process.exitCode = 1;
 });

@@ -14,16 +14,29 @@ export function cleanHead(root: string): string {
   return shaSchema.parse(git(root, 'rev-parse', 'HEAD'));
 }
 
-function refs(root: string, ref: string): string | undefined {
-  const result = git(root, 'ls-remote', '--refs', 'origin', ref);
+function refs(root: string, ref: string, execute = git): string | undefined {
+  const result = execute(root, 'ls-remote', '--refs', 'origin', ref);
   return result ? shaSchema.parse(result.split('\t')[0]) : undefined;
 }
 
-export function push(root: string, sha: string, branch: string): void {
-  shaSchema.parse(sha);
-  if (!/^(branch-night-\d{4}-\d{2}-\d{2}|alibi\/[0-9a-f]{16})$/.test(branch)) throw new Error('Unsafe push ref');
+const jobRef = /^alibi\/\d{4}-\d{2}-\d{2}-[0-9a-f]{16}$/;
+
+export function deleteJobBranch(root: string, branch: string, expected: string, execute = git): boolean {
+  if (!jobRef.test(branch)) throw new Error('Unsafe deletion ref');
+  const sha = shaSchema.parse(expected);
   const ref = `refs/heads/${branch}`;
-  if (refs(root, ref) !== sha) git(root, 'push', 'origin', `${sha}:${ref}`);
+  const remote = refs(root, ref, execute);
+  if (!remote) return true;
+  if (remote !== sha) return false;
+  execute(root, 'push', `--force-with-lease=${ref}:${sha}`, 'origin', `:${ref}`);
+  return true;
+}
+
+export function push(root: string, sha: string, branch: string, execute = git): void {
+  shaSchema.parse(sha);
+  if (!/^branch-night-\d{4}-\d{2}-\d{2}$/.test(branch) && !jobRef.test(branch)) throw new Error('Unsafe push ref');
+  const ref = `refs/heads/${branch}`;
+  if (refs(root, ref, execute) !== sha) execute(root, 'push', 'origin', `${sha}:${ref}`);
 }
 
 export function ensureNight(target: string, branch: string): string {

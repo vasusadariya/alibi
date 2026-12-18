@@ -8,6 +8,7 @@ import { cleanHead } from './git.ts';
 import { issueSchema } from './model.ts';
 import type { Issue, PR } from './model.ts';
 import { command } from './process.ts';
+import { Halt } from './service.ts';
 
 const host = 'https://sonarcloud.io';
 const taskSchema = z.object({ task: z.object({ status: z.string(), analysisId: z.string().min(1).optional(),
@@ -17,7 +18,8 @@ const conditionSchema = z.object({ status: z.string(), metricKey: z.string(), co
 const gateSchema = z.object({ projectStatus: z.object({ status: z.string(), conditions: z.array(conditionSchema).default([]) }) });
 const branchSchema = z.object({ branches: z.array(z.object({ name: z.string(), type: z.string() })) });
 const rawIssue = z.object({ key: z.string(), rule: z.string().optional(), component: z.string().optional(),
-  line: z.number().int().positive().nullable().optional(), message: z.string().optional(), status: z.string().optional() });
+  line: z.number().int().positive().nullable().optional(), message: z.string().optional(), status: z.string().optional(),
+  textRange: z.object({ startLine: z.number().int().positive(), startOffset: z.number().int().nonnegative() }).optional() });
 const issuesSchema = z.object({ issues: z.array(rawIssue), paging: z.object({ total: z.number().int().nonnegative() }) });
 export type Gate = { sha: string; analysisId: string } & ({ ok: true } | { ok: false; detail: string });
 type ScannerGate = 'passed' | 'failed' | 'unknown';
@@ -96,7 +98,9 @@ export class Sonar {
   async branch(root: string, sha: string, name: string, lcov?: string): Promise<void> {
     await this.scan(root, sha, lcov, name);
     const { branches } = branchSchema.parse(await this.api('/api/project_branches/list', { project: this.config.project }));
-    if (branches.find(branch => branch.name === name)?.type !== 'LONG') throw new Error(`${name} is not a LONG SonarQube branch`);
+    const type = branches.find(branch => branch.name === name)?.type;
+    if (!type) throw new Error(`${name} has no SonarQube branch analysis yet`);
+    if (type !== 'LONG') throw new Halt(`${name} is not a LONG SonarQube branch`);
   }
   async gate(root: string, sha: string, pr: PR, lcov: string): Promise<Gate> {
     if (pr.headRefOid !== sha) throw new Error('PR head does not match scan commit');
@@ -117,7 +121,8 @@ export class Sonar {
       }));
       for (const issue of response.issues) {
         const prefix = `${this.config.project}:`;
-        issues.push(issueSchema.parse({ ...issue, file: issue.component?.startsWith(prefix) ? issue.component.slice(prefix.length) : '—', line: issue.line ?? null }));
+        issues.push(issueSchema.parse({ ...issue, file: issue.component?.startsWith(prefix) ? issue.component.slice(prefix.length) : '—',
+          line: issue.textRange?.startLine ?? issue.line ?? null, column: issue.textRange?.startOffset }));
       }
       if (issues.length >= response.paging.total) return issues;
       if (!response.issues.length) break;

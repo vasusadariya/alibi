@@ -17,14 +17,14 @@ export function checked(result: Result, label: string): string {
 }
 
 export async function testCommand(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv,
-  folder: string, timeout: number): Promise<Result> {
+  folder: string, timeout: number, owner = process.pid): Promise<Result> {
   const lock = join(folder, 'test.lock');
   checkTestLock(lock);
   const isTs = import.meta.url.endsWith('.ts');
   const wrapper = fileURLToPath(new URL(isTs ? './test-child.ts' : './test-child.js', import.meta.url));
   const flags = isTs ? ['--experimental-strip-types'] : [];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...flags, wrapper, folder, String(process.pid), file, ...args],
+    const child = spawn(process.execPath, [...flags, wrapper, folder, String(owner), file, ...args],
       { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', timedOut = false;
     const pid = child.pid;

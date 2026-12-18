@@ -58,6 +58,14 @@ export function readConfig(home: string, env = process.env) {
 }
 
 export type Config = ReturnType<typeof readConfig>;
+export const nightLimits = { hours: 6.5, jobs: 30, edits: 120, editSeconds: 900, failures: 3, crashes: 10,
+  idleMs: 15 * 60_000, graceMs: 30 * 60_000 };
+
+export function redactEnv(text: string, env = process.env): string {
+  const names = ['SONAR_TOKEN', 'TEST_DATABASE_URL', 'GH_TOKEN', 'GITHUB_TOKEN', 'GEMINI_API_KEY', 'DISCORD_WEBHOOK_URL',
+    ...Object.keys(env).filter(name => name.endsWith('_API_KEY'))];
+  return redact(text, names.map(name => env[name] ?? ''));
+}
 
 export function childEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
