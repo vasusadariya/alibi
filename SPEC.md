@@ -29,7 +29,7 @@ Validate every handoff against a schema, save it in the ledger and write it to t
 ```ts
 // itemId is a short hash of rule + file + function name, so it is the same every night.
 type PlanItem = { itemId: string; issueKey: string; rule: string; file: string; line: number;
-                  functionName: string; risk: "low" | "medium" | "high"; preserve: string };
+                  functionName: string; risk: "low" | "medium" | "high"; preserve: string; message?: string };
 type Check    = { name: string; ok: boolean; detail: string };
 type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean;
                   checks: Check[]; explanation: string };
@@ -49,13 +49,15 @@ Put Alibi's worktrees in `WORKTREE_DIR`, a folder next to `TARGET_REPO`, outside
 4. **fix**: Tirion fixes the issue without touching the witness.
 5. **recheck**: the witness file's hash is unchanged, the full test suite and typecheck pass, the mutation check still passes, and the diff guard passes (section 4).
 6. **gate**: commit, push, open a **draft** PR into the night branch, scan it, and read the gate.
-7. **merge**: if the gate is `OK`, mark the PR ready and squash-merge it into the night branch with `gh pr merge --squash --match-head-commit <sha>`, where `<sha>` is the scanned commit. Do not merge if the head moved. Otherwise leave the PR as a draft, labelled `alibi-rejected`.
+7. **merge**: if the gate is `OK`, remove any `alibi-rejected` label, mark the PR ready and squash-merge it into the night branch with `gh pr merge --squash --match-head-commit <sha>`, where `<sha>` is the scanned commit. If the head moved, stop without merging or spending a rework. Leave exact gate failures as drafts labelled `alibi-rejected`.
 8. **close**: record the result and remove the worktree.
 
-A rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's explanation, at most 2 times per item. Persist the rework count in the ledger so a restart cannot reset it. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
+A code rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's evidence, at most 2 times per item. Include failing test names and errors, compiler diagnostics, or the failed gate conditions and new PR issues (rule, file, line and message), as applicable. Redact secrets and local paths before passing the evidence to Tirion, and keep it under 3,000 characters. Persist the rework count in the ledger so a restart cannot reset it. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
+
+Network, push, GitHub and SonarQube API failures, scan timeouts and inconclusive gate results stop merge authorization but do not reject the code or spend a rework. Retry the same service operation up to three times after the initial failure, with backoff, then stop at the current step for a rerun. Reconcile GitHub state before retrying a merge whose response was lost.
 
 ### Mutants
-Use the TypeScript compiler API to find the function containing the issue, then apply one change at a time: swap `===`/`!==`, `&&`/`||`, `<`/`>=`, `>`/`<=`, and negate `if` and ternary conditions. Spread the picks across the function. A test timeout counts as caught. List survivors in the log.
+Use the TypeScript compiler API to find the function containing the issue, then apply one change at a time: swap `===`/`!==`, `&&`/`||`, `<`/`>=`, `>`/`<=`, and negate `if` and ternary conditions. Spread the picks across the selected functions. A test timeout counts as caught. List survivors in the log. For the post-fix recheck, use the original function (matched without absolute line numbers) plus the functions added or changed in the flagged file. If fewer than three mutants remain, log that mutation recheck was skipped and rely on the unchanged witness and passing full suite. The initial proof still requires at least three mutants.
 
 ### What to skip
 In v1, skip `.tsx` files, test files, generated files, and functions that yield fewer than 3 mutants. Record each skip with its reason.
@@ -96,7 +98,8 @@ tirion --prompt "<the full concrete task>" --mode build --access workspace --pro
 - Scan each PR with `sonar.pullrequest.key`, `sonar.pullrequest.branch`, `sonar.pullrequest.base` and `sonar.qualitygate.wait=true`.
 - Create coverage in the item's own worktree with Node's test runner (`--experimental-test-coverage` and the `lcov` reporter) and pass it through `sonar.javascript.lcov.reportPaths`.
 - The scanned checkout must be clean, and its HEAD must equal the PR's head commit on GitHub.
-- Read the gate by **analysis ID**: take the compute task from the scanner's report file, wait for `SUCCESS`, then ask for that analysis. Do not read "the latest result". If the scanner and the API disagree, treat it as a fail.
+- Read the gate by **analysis ID**: take the compute task from the scanner's report file, wait for `SUCCESS`, then ask for that analysis. Do not read "the latest result". Require agreement between the scanner and API: only a confirmed `OK` authorizes merge, and only a confirmed `ERROR` for that exact commit rejects the code. A disagreement or uncomputed gate is a service failure.
+- Title the PR with the rule and function name. Include the SonarQube message, file and line, what was preserved, witness result, checks run, rework count, and links to the issue and exact analysis once available. Credit Tirion for writing it and Alibi for checking it. Update the body as results become available.
 - After a merge, rescan the night branch and check that the original issue key is closed. If it is not, say so in the report.
 
 The built-in "Sonar way" gate requires 80% coverage on new code once a change reaches 20 new lines. The witness test is what earns that.
@@ -145,7 +148,7 @@ Write the intent to the ledger before each effect and the result after it.
 {"ts":"2026-12-20T18:42:07.113Z","run":"2026-12-20","pid":4211,"item":"a1b2","agent":"verifier","event":"check","name":"mutants","ok":true,"detail":"7 of 8 caught","ms":41210}
 ```
 
-Log every step start and end, handoff, retry, gate result, restart, resume and brake. Redact anything that looks like a token.
+Log every step start and end, handoff, retry, gate result, restart, resume and brake. Redact anything that looks like a token. Keep `runs/` eligible for submission as evidence; do not git-ignore it.
 
 `runs/<date>/report.md` must fit on one screen:
 1. **Needs you**: the one night-branch PR to review, plus anything uncertain

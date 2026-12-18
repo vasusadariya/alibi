@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { hash } from './model.ts';
 import type { Clean } from './log.ts';
 import type { Check, Outcome, Plan, Status } from './model.ts';
+import type { Gate } from './sonar.ts';
 
 export const steps = ['prepare', 'pin', 'prove', 'fix', 'recheck', 'gate', 'merge', 'close'] as const;
 export type Step = typeof steps[number];
@@ -11,6 +12,7 @@ export type Item = {
   witnessSha?: string; witnessHash?: string; existingChecks?: Check[];
   fixBase?: string; fixBaseBlob?: string; fixBlob?: string; fixSha?: string; pr?: number; gatedSha?: string; analysisId?: string;
   issueClosed?: boolean; branchRefreshed?: boolean; mergeStarted?: boolean;
+  witnessChecks?: Check[]; fixChecks?: Check[]; gateResult?: Gate;
 };
 type Night = { date: string; baseline?: string; scanned?: string };
 

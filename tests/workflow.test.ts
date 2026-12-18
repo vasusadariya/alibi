@@ -6,23 +6,101 @@ import { fileURLToPath } from 'node:url';
 import { childEnv } from '../src/config.ts';
 import { test } from 'node:test';
 import { fakeItem, fixSha, otherSha } from './fake-item.ts';
-import { gateResult, scanRefArgs } from '../src/sonar.ts';
+import { gateDecision, gateEvidence, scanRefArgs } from '../src/sonar.ts';
+import { prompt } from '../src/tirion.ts';
 
-for (const failure of ['error', 'timeout', 'not computed', 'scanner disagreement']) {
-  test(`a gate ${failure} never merges`, async t => {
+for (const failure of ['error', 'timeout', 'not computed', 'scanner disagreement', 'wrong SHA']) {
+  test(`a gate ${failure} pauses without a rework or merge`, async t => {
     const f = fakeItem(t);
+    let attempts = 0;
+    const gate = f.ops.gate;
     f.ops.gate = async () => {
+      attempts++;
+      if (failure === 'wrong SHA') return { ok: false, sha: otherSha, analysisId: 'other', detail: 'real gate for another SHA' };
       if (failure === 'error' || failure === 'timeout') throw new Error(failure);
-      return gateResult(failure === 'not computed' ? 'NONE' : 'OK', fixSha, 'analysis-1', false);
+      gateDecision(failure === 'not computed' ? 'NONE' : 'OK', 'unknown');
+      assert.fail('Inconclusive gate must throw');
     };
-    await f.run();
+    await assert.rejects(f.run(), /service retries exhausted/);
     assert.deepEqual(f.calls.merges, []);
     assert.equal(f.pr.isDraft, true);
-    assert.equal(f.calls.rejections, 3);
-    assert.equal(f.saved().reworks, 2);
-    assert.equal(f.saved().status, 'dropped');
+    assert.equal(f.calls.rejections, 0);
+    assert.equal(f.calls.edits, 2);
+    assert.equal(f.saved().reworks, 0);
+    assert.equal(f.saved().step, 'gate');
+    assert.equal(attempts, 4);
+    assert.deepEqual(f.calls.backoff, [1000, 2000, 4000]);
+    f.restart();
+    f.ops.gate = gate;
+    await f.run();
+    assert.equal(f.calls.edits, 2);
+    assert.equal(f.saved().status, 'merged');
   });
 }
+
+for (const service of ['push', 'open', 'review', 'clearRejection'] as const) {
+  test(`${service} failure exhausts retries without spending a rework`, async t => {
+    const f = fakeItem(t);
+    const original = f.ops[service];
+    let attempts = 0;
+    f.ops[service] = () => { attempts++; throw new Error('service unavailable'); };
+    await assert.rejects(f.run(), /service retries exhausted/);
+    assert.equal(attempts, 4);
+    assert.equal(f.saved().reworks, 0);
+    assert.equal(f.saved().step, 'gate');
+    assert.equal(f.calls.edits, 2);
+    assert.equal(f.calls.merges.length, 0);
+    Object.assign(f.ops, { [service]: original });
+    await f.run();
+    assert.equal(f.calls.gates, 1);
+    assert.equal(f.saved().status, 'merged');
+  });
+}
+
+const rejected = (detail: string) => ({ ok: false as const, sha: fixSha, analysisId: 'failed-analysis', detail });
+
+test('a real gate failure sends redacted evidence to Tirion and clears the label after rework passes', async t => {
+  const f = fakeItem(t);
+  const originalGate = f.ops.gate;
+  const originalEdit = f.ops.edit;
+  const detail = gateEvidence([{ status: 'ERROR', metricKey: 'new_coverage', actualValue: '65', comparator: 'LT', errorThreshold: '80' }],
+    [{ key: 'new', rule: 'typescript:S1', file: 'src/foo.ts', line: 5, message: `Remove the extra branch (fake-secret at /Users/alibi/temp); ${'x'.repeat(4000)}` }]);
+  f.ops.gate = async (item, ...args) => item.reworks ? originalGate(item, ...args) : rejected(detail);
+  f.ops.edit = async (stage, item, plan) => {
+    if (item.reworks) {
+      assert.ok(item.reason && item.reason.length < 3000);
+      const text = prompt(stage, plan, item.reason);
+      assert.match(text, /new_coverage: 65 \(LT 80\)/);
+      assert.match(text, /typescript:S1 src\/foo.ts:5 — Remove the extra branch/);
+      assert.doesNotMatch(text, /fake-secret|\/Users\/alibi/);
+    }
+    return originalEdit(stage, item, plan);
+  };
+  await f.run();
+  assert.equal(f.saved().reworks, 1);
+  assert.equal(f.calls.rejections, 1);
+  assert.equal(f.calls.cleared, 1);
+  assert.match(f.calls.reviews[1].body, /analysisId=failed-analysis/);
+  assert.match(f.calls.reviews.at(-1)!.body, /analysisId=analysis-1/);
+  assert.equal(f.saved().status, 'merged');
+});
+
+test('only agreeing scanner and API decisions authorize a gate outcome', () => {
+  assert.equal(gateDecision('ERROR', 'failed'), false);
+  assert.equal(gateDecision('OK', 'passed'), true);
+  assert.throws(() => gateDecision('ERROR', 'passed'), /No confirmed/);
+  assert.throws(() => gateDecision('NONE', 'failed'), /No confirmed/);
+});
+
+test('a gate rejection is not applied after the head changes while updating the review', async t => {
+  const f = fakeItem(t);
+  f.ops.gate = async () => rejected('Coverage below threshold');
+  f.ops.review = () => { f.pr.headRefOid = otherSha; };
+  await assert.rejects(f.run(), /head moved/);
+  assert.equal(f.calls.rejections, 0);
+  assert.equal(f.saved().reworks, 0);
+  assert.deepEqual(f.calls.merges, []);
+});
 
 test('only PR scans ask the scanner to wait for a quality gate', t => {
   const { pr } = fakeItem(t);
@@ -44,10 +122,10 @@ test('success merges exactly the scanned commit and records issue closure', asyn
 test('a head move after ready blocks the merge', async t => {
   const f = fakeItem(t);
   f.ops.ready = () => { f.pr.isDraft = false; f.pr.headRefOid = otherSha; };
-  await f.run();
+  await assert.rejects(f.run(), /head moved/);
   assert.deepEqual(f.calls.merges, []);
   assert.equal(f.pr.isDraft, true);
-  assert.equal(f.saved().status, 'dropped');
+  assert.equal(f.saved().reworks, 0);
 });
 
 test('GitHub head matching also rejects a move at merge time', async t => {
@@ -59,21 +137,27 @@ test('GitHub head matching also rejects a move at merge time', async t => {
     f.pr.headRefOid = otherSha;
     throw new Error('GitHub rejected a head mismatch');
   };
-  await f.run();
+  await assert.rejects(f.run(), /head moved/);
   assert.ok(attempted);
   assert.deepEqual(f.calls.merges, []);
-  assert.equal(f.saved().status, 'dropped');
+  assert.equal(f.saved().reworks, 0);
 });
 
 test('a restart reconciles a merge GitHub completed before the ledger recorded it', async t => {
   const f = fakeItem(t);
   const merge = f.ops.merge;
-  f.ops.merge = (...args) => { merge(...args); throw new Error('lost merge response'); };
-  await assert.rejects(f.run(), /lost merge response/);
+  const view = f.ops.pr;
+  f.ops.merge = (...args) => {
+    merge(...args);
+    f.ops.pr = () => { throw new Error('GitHub offline after merge'); };
+    throw new Error('lost merge response');
+  };
+  await assert.rejects(f.run(), /GitHub offline after merge/);
   assert.equal(f.saved().step, 'merge');
   assert.equal(f.saved().status, 'gated');
   assert.equal(f.pr.state, 'MERGED');
   f.restart();
+  f.ops.pr = view;
   f.ops.merge = () => { assert.fail('Merge must not be sent a second time'); };
   await f.run();
   assert.deepEqual(f.calls.merges, [fixSha]);
@@ -106,7 +190,7 @@ test('a killed Omega process resumes after a persisted fake GitHub merge', async
 test('rework count survives a restart', async t => {
   const f = fakeItem(t);
   let gateCalls = 0;
-  f.ops.gate = async () => { gateCalls++; return { ok: false, detail: 'Gate unavailable' }; };
+  f.ops.gate = async () => { gateCalls++; return rejected('Coverage below threshold'); };
   const edit = f.ops.edit;
   f.ops.edit = async (...args) => {
     if (args[1].reworks === 1) throw new Error('stopped after first rejection');

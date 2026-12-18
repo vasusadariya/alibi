@@ -12,16 +12,27 @@ import { command } from './process.ts';
 const host = 'https://sonarcloud.io';
 const taskSchema = z.object({ task: z.object({ status: z.string(), analysisId: z.string().min(1).optional(),
   pullRequest: z.coerce.string().optional(), componentKey: z.string() }) });
-const gateSchema = z.object({ projectStatus: z.object({ status: z.string() }) });
+const conditionSchema = z.object({ status: z.string(), metricKey: z.string(), comparator: z.string().optional(),
+  actualValue: z.string().optional(), errorThreshold: z.string().optional() });
+const gateSchema = z.object({ projectStatus: z.object({ status: z.string(), conditions: z.array(conditionSchema).default([]) }) });
 const branchSchema = z.object({ branches: z.array(z.object({ name: z.string(), type: z.string() })) });
 const rawIssue = z.object({ key: z.string(), rule: z.string().optional(), component: z.string().optional(),
   line: z.number().int().positive().nullable().optional(), message: z.string().optional(), status: z.string().optional() });
 const issuesSchema = z.object({ issues: z.array(rawIssue), paging: z.object({ total: z.number().int().nonnegative() }) });
-export type Gate = { ok: true; sha: string; analysisId: string } | { ok: false; detail: string };
+export type Gate = { sha: string; analysisId: string } & ({ ok: true } | { ok: false; detail: string });
+type ScannerGate = 'passed' | 'failed' | 'unknown';
 
-export function gateResult(status: string, sha: string, analysisId: string, scannerPassed: boolean): Gate {
-  return status === 'OK' && scannerPassed ? { ok: true, sha, analysisId }
-    : { ok: false, detail: `Exact analysis gate: ${status}; scanner ${scannerPassed ? 'passed' : 'did not pass'}` };
+export function gateDecision(status: string, scanner: ScannerGate): boolean {
+  if (status === 'OK' && scanner === 'passed') return true;
+  if (status === 'ERROR' && scanner === 'failed') return false;
+  throw new Error(`No confirmed quality gate verdict: API ${status}; scanner ${scanner}`);
+}
+
+export function gateEvidence(conditions: z.infer<typeof conditionSchema>[], issues: Issue[]): string {
+  const failed = conditions.filter(condition => condition.status === 'ERROR').map(condition =>
+    `${condition.metricKey}: ${condition.actualValue ?? '—'} (${condition.comparator ?? 'threshold'} ${condition.errorThreshold ?? '—'})`);
+  return ['Exact analysis gate: ERROR', `Failed conditions: ${failed.join('; ') || 'none returned'}`,
+    `New open PR issues (${issues.length}):`, ...issues.map(issue => `${issue.rule} ${issue.file}:${issue.line ?? '—'} — ${issue.message}`)].join('\n');
 }
 
 export function scanRefArgs(ref: string, pr?: PR): string[] {
@@ -65,8 +76,8 @@ export class Sonar {
         ...(lcov ? [`javascript.lcov.reportPaths=${lcov}`] : []),
         ...scanRefArgs(ref, pr),
       ];
-      const scanner = join(this.config.home, 'node_modules', '.bin', 'sonar-scanner-npm');
-      const result = command(scanner, props.map(prop => `-Dsonar.${prop}`), root,
+      const executable = join(this.config.home, 'node_modules', '.bin', 'sonar-scanner-npm');
+      const result = command(executable, props.map(prop => `-Dsonar.${prop}`), root,
         { ...childEnv(), SONAR_TOKEN: this.config.token, SONAR_USER_HOME: join(this.config.home, '.alibi', 'sonar-cache') }, 240_000);
       if (result.timedOut) throw new Error('Sonar scanner timed out');
       if (!pr && result.code !== 0) throw new Error(`Night branch scanner failed (exit ${result.code})`);
@@ -76,8 +87,10 @@ export class Sonar {
       const analysisId = await this.completed(id, pr);
       if (cleanHead(root) !== sha) throw new Error('Checkout changed during scan');
       const output = `${result.stdout}\n${result.stderr}`;
-      return { analysisId, scannerPassed: result.code === 0 && /QUALITY GATE STATUS:\s*PASSED\b/.test(output) &&
-        !/QUALITY GATE STATUS:\s*(?:FAILED|NOT COMPUTED)\b/.test(output) };
+      const statuses = [...output.matchAll(/QUALITY GATE STATUS:\s*(PASSED|FAILED|NOT COMPUTED)\b/g)].map(match => match[1]);
+      const scanner: ScannerGate = statuses.length && statuses.every(status => status === 'PASSED') && result.code === 0 ? 'passed'
+        : statuses.length && statuses.every(status => status === 'FAILED') && result.code !== null && result.code !== 0 ? 'failed' : 'unknown';
+      return { analysisId, scanner };
     } finally { rmSync(work, { recursive: true, force: true }); }
   }
   async branch(root: string, sha: string, name: string, lcov?: string): Promise<void> {
@@ -86,16 +99,21 @@ export class Sonar {
     if (branches.find(branch => branch.name === name)?.type !== 'LONG') throw new Error(`${name} is not a LONG SonarQube branch`);
   }
   async gate(root: string, sha: string, pr: PR, lcov: string): Promise<Gate> {
-    if (pr.headRefOid !== sha) return { ok: false, detail: 'PR head does not match scan commit' };
+    if (pr.headRefOid !== sha) throw new Error('PR head does not match scan commit');
+    if (!/^SF:.+/m.test(readFileSync(lcov, 'utf8'))) throw new Error('Missing LCOV records for verified fix');
     const scan = await this.scan(root, sha, lcov, pr.headRefName, pr);
     const { projectStatus } = gateSchema.parse(await this.api('/api/qualitygates/project_status', { analysisId: scan.analysisId }));
-    return gateResult(projectStatus.status, sha, scan.analysisId, scan.scannerPassed);
+    const analysis = { sha, analysisId: scan.analysisId };
+    if (gateDecision(projectStatus.status, scan.scanner)) return { ...analysis, ok: true };
+    const issues = await this.openIssues({ pullRequest: String(pr.number) });
+    return { ...analysis, ok: false, detail: gateEvidence(projectStatus.conditions, issues) };
   }
-  async issues(branch: string): Promise<Issue[]> {
+  issues(branch: string): Promise<Issue[]> { return this.openIssues({ branch }); }
+  private async openIssues(ref: { branch: string } | { pullRequest: string }): Promise<Issue[]> {
     const issues: Issue[] = [];
     for (let page = 1; page <= 20; page++) {
       const response = issuesSchema.parse(await this.api('/api/issues/search', {
-        componentKeys: this.config.project, branch, resolved: 'false', p: String(page), ps: '500',
+        componentKeys: this.config.project, ...ref, resolved: 'false', p: String(page), ps: '500',
       }));
       for (const issue of response.issues) {
         const prefix = `${this.config.project}:`;

@@ -10,6 +10,7 @@ import type { Checks } from './checks.ts';
 import { prompt, tirion } from './tirion.ts';
 import type { Edit } from './tirion.ts';
 import { Verification, witnessHash } from './verification.ts';
+import { prReview } from './pr-review.ts';
 
 export interface Ops {
   prepare(item: Item, plan: Plan): void;
@@ -22,7 +23,10 @@ export interface Ops {
   prove(item: Item, plan: Plan): Promise<Check[]>;
   recheck(item: Item, plan: Plan): Promise<Check[]>;
   push(item: Item, plan: Plan): void;
-  open(plan: Plan): PR;
+  open(item: Item, plan: Plan): PR;
+  review(item: Item, plan: Plan, pr: PR): void;
+  clearRejection(number: number): void;
+  draft(pr: PR): void;
   pr(number: number): PR;
   gate(item: Item, plan: Plan, pr: PR): Promise<Gate>;
   reject(pr: PR): void;
@@ -33,7 +37,7 @@ export interface Ops {
 }
 
 export function operations(deps: {
-  trees: Trees; github: GitHub; checks: Checks; sonar: Sonar; night: string;
+  trees: Trees; github: GitHub; checks: Checks; sonar: Sonar; night: string; project: string;
   lcov: (id: string) => string; refresh: (key: string) => Promise<boolean>; clean: Clean;
 }): Ops {
   const { trees, github, checks, sonar, night } = deps;
@@ -76,20 +80,17 @@ export function operations(deps: {
       return sha;
     },
     prove: (item, plan) => verifier.prove(trees.open(plan.itemId, item.witnessSha!, itemBranch(plan)), item.witnessSha!, plan, witnessPath(plan)),
-    recheck: (item, plan) => verifier.recheck(withFix(item, plan, item.fixBlob), item, plan),
+    recheck: (item, plan) => verifier.recheck(withFix(item, plan, item.fixBlob), item, plan, deps.lcov(plan.itemId)),
     push(item, plan) {
       const root = trees.open(plan.itemId, item.fixSha!, itemBranch(plan));
       push(root, cleanHead(root), itemBranch(plan));
     },
-    open: plan => github.open(itemBranch(plan), night, plan.itemId),
+    open: (item, plan) => github.open(itemBranch(plan), night, prReview(deps.project, night, item, plan, deps.clean)),
+    review: (item, plan, pr) => github.update(pr.number, prReview(deps.project, night, item, plan, deps.clean)),
+    clearRejection: number => github.clearRejection(number),
+    draft: pr => github.draft(pr),
     pr: number => github.view(number),
-    async gate(item, plan, pr) {
-      const root = path(plan);
-      const file = deps.lcov(plan.itemId);
-      const coverage = await checks.tests(root, undefined, file);
-      if (!coverage.ok) return { ok: false, detail: coverage.detail };
-      return sonar.gate(root, item.fixSha!, pr, file);
-    },
+    gate: (item, plan, pr) => sonar.gate(path(plan), item.fixSha!, pr, deps.lcov(plan.itemId)),
     reject: pr => github.reject(pr),
     ready: number => github.ready(number),
     merge: (number, sha) => github.merge(number, sha),

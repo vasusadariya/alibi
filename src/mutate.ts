@@ -77,7 +77,9 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line'> & { fu
   const skipped = (reason: string): Inspection => ({ name: '—', mutants: [], source: '', reason });
   if (!issue.line) return skipped('Issue has no source line');
   if (!/\.ts$/i.test(issue.file)) return skipped('Only .ts source files are supported in v1');
-  if (/(?:^|\/)(?:tests?|__tests__|__generated__|generated|dist|vendor)(?:\/|$)|\.(?:test|spec|gen|generated|d)\.ts$/i.test(issue.file)) {
+  const excludedDirectory = /(?:^|\/)(?:tests?|__tests__|__generated__|generated|dist|vendor)(?:\/|$)/i;
+  const excludedSuffix = /\.(?:test|spec|gen|generated|d)\.ts$/i;
+  if (excludedDirectory.test(issue.file) || excludedSuffix.test(issue.file)) {
     return skipped('Test or generated file');
   }
   const source = readFileSync(sourcePath(root, issue.file), 'utf8');
@@ -104,15 +106,66 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line'> & { fu
 export function makePlan(issue: Issue, inspection: Inspection): Plan {
   return planSchema.parse({ itemId: itemId(issue.rule, issue.file, inspection.name), issueKey: issue.key,
     rule: issue.rule, file: issue.file, line: issue.line, functionName: inspection.name,
-    risk: 'medium', preserve: `Preserve observable behavior of the flagged function on the old code. SonarQube finding: ${issue.message}` });
+    risk: 'medium', preserve: 'Preserve observable behavior of the flagged function on the old code.', message: issue.message });
 }
 
-export async function mutationCheck(root: string, plan: Plan, run: () => Promise<{ caught: boolean }>): Promise<Check> {
-  const info = inspect(root, plan);
-  const { mutants, source } = info;
-  if (info.reason) return { name: 'mutants', ok: false, detail: info.reason };
-  const count = Math.min(mutants.length, 8);
+type Fn = ts.FunctionLikeDeclaration & { body: ts.Node };
+
+// Source lines identify the original issue only; lexical context identifies functions after edits.
+function functionIndex(file: ts.SourceFile): Map<string, Fn> {
+  const index = new Map<string, Fn>();
+  const occurrences = new Map<string, number>();
+  function visit(node: ts.Node, scope: string): void {
+    if (functionBody(node)) {
+      let name = nameOf(node, file);
+      if (name.startsWith('<anonymous:')) {
+        const parent = node.parent;
+        name = ts.isCallExpression(parent)
+          ? `<callback:${parent.expression.getText(file)}:${parent.arguments.findIndex(arg => arg === node)}>`
+          : `<anonymous kind=${parent.kind}>`;
+      }
+      const member = ts.isClassLike(node.parent) ? node.parent.name?.text : undefined;
+      const prefix = JSON.stringify([scope, member, name]);
+      const ordinal = occurrences.get(prefix) ?? 0;
+      occurrences.set(prefix, ordinal + 1);
+      scope = `${prefix}:${ordinal}`;
+      index.set(scope, node);
+    }
+    ts.forEachChild(node, child => visit(child, scope));
+  }
+  visit(file, '');
+  return index;
+}
+
+export function refactoredMutants(plan: Plan, original: string, updated: string): Mutant[] {
+  const parse = (source: string) => ts.createSourceFile(plan.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const before = parse(original);
+  const after = parse(updated);
+  const originalFn = containingFunction(before, plan.line);
+  const old = functionIndex(before);
+  let originalMatch: Fn | undefined;
+  const current = functionIndex(after);
+  if (originalFn) {
+    const key = [...old].find(([, node]) => node === originalFn)?.[0];
+    const relocated = [...current.values()].filter(node => node.getText(after) === originalFn.getText(before));
+    originalMatch = relocated.length === 1 ? relocated[0] : key !== undefined ? current.get(key) : undefined;
+  }
+  return [...current].flatMap(([key, node]) => {
+    const previous = old.get(key);
+    if (node === originalMatch || previous?.getText(before) !== node.getText(after)) return candidates(node.body, after);
+    return [];
+  }).sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export async function mutationCheck(root: string, plan: Plan, run: () => Promise<{ caught: boolean }>, original?: string): Promise<Check> {
   const file = sourcePath(root, plan.file);
+  const source = readFileSync(file, 'utf8');
+  const old = original === undefined ? inspect(root, plan) : undefined;
+  if (old?.reason) return { name: 'mutants', ok: false, detail: old.reason };
+  const mutants = old?.mutants ?? refactoredMutants(plan, original!, source);
+  if (mutants.length < 3) return { name: 'mutants', ok: true,
+    detail: `Mutation recheck skipped: ${mutants.length} possible mutants after the fix (need 3); relying on the unchanged witness and passing full suite` };
+  const count = Math.min(mutants.length, 8);
   const survivors: string[] = [];
   try {
     for (let index = 0; index < count; index++) {

@@ -31,8 +31,9 @@ export class Verification {
     const name = `${plan.itemId}-mutants`;
     const root = this.trees.open(name, sha);
     try {
+      const original = blob ? readFileSync(sourcePath(root, plan.file), 'utf8') : undefined;
       if (blob) restoreBlob(root, plan.file, blob);
-      return await mutationCheck(root, plan, () => this.runner.tests(root, witness));
+      return await mutationCheck(root, plan, () => this.runner.tests(root, witness), original);
     } finally { this.trees.close(name); }
   }
   async prove(root: string, sha: string, plan: Plan, witness?: string): Promise<Check[]> {
@@ -45,13 +46,14 @@ export class Verification {
     checks.push(await this.mutants(sha, plan, witness));
     return checks;
   }
-  async recheck(root: string, item: Item, plan: Plan): Promise<Check[]> {
+  async recheck(root: string, item: Item, plan: Plan, lcov: string): Promise<Check[]> {
     const witness = witnessPath(plan);
     const checks = [unchanged(root, item, plan), guard(inspectDiff(root, item.witnessSha!), 'fix', plan.file, witness)];
     const total = inspectDiff(root, item.base!);
     checks.push({ name: 'total diff', ok: total.lines <= 200, detail: `${total.lines} changed lines (limit: 200)` });
     if (checks.some(check => !check.ok)) return checks;
-    checks.push(await this.runner.tests(root), this.runner.typecheck(root));
+    if (item.witnessHash) checks.push(await this.runner.tests(root, witness));
+    checks.push(await this.runner.tests(root, undefined, lcov), this.runner.typecheck(root));
     if (checks.every(check => check.ok)) {
       checks.push(await this.mutants(item.witnessSha!, plan, item.witnessHash ? witness : undefined, item.fixBlob));
     }

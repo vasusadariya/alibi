@@ -6,7 +6,9 @@ import type { Ops } from '../src/item-operations.ts';
 import { Ledger } from '../src/ledger.ts';
 import type { Item } from '../src/ledger.ts';
 import { Machine } from '../src/machine.ts';
-import { gateResult } from '../src/sonar.ts';
+import { prReview } from '../src/pr-review.ts';
+import type { Review } from '../src/pr-review.ts';
+import { redact } from '../src/config.ts';
 import type { Check, Plan, PR } from '../src/model.ts';
 import { runOne } from '../src/workflow.ts';
 
@@ -16,7 +18,7 @@ export const night = 'branch-night-2026-12-20';
 export const good: Check = { name: 'good', ok: true, detail: 'checks passed' };
 const plan: Plan = {
   itemId: '1234567890abcdef', issueKey: 'issue-1', rule: 'typescript:S1', file: 'src/example.ts', line: 1,
-  functionName: 'example', risk: 'medium', preserve: 'preserve behavior',
+  functionName: 'example', risk: 'medium', preserve: 'preserve behavior', message: 'Simplify the example',
 };
 
 export function fakeItem(t: TestContext) {
@@ -29,8 +31,10 @@ export function fakeItem(t: TestContext) {
 export function openFakeItem(root: string) {
   const path = join(root, 'ledger.sqlite');
   const omega = join(root, 'omega.sqlite');
-  let ledger = new Ledger(path);
-  const calls = { merges: [] as string[], rejections: 0, edits: 0, refreshes: 0, closes: 0, prepares: 0, gates: 0 };
+  const clean = (text: string) => redact(text, ['fake-secret']);
+  let ledger = new Ledger(path, clean);
+  const calls = { merges: [] as string[], rejections: 0, edits: 0, refreshes: 0, closes: 0, prepares: 0, gates: 0,
+    cleared: 0, reviews: [] as Review[], backoff: [] as number[] };
   const item: Item = { id: plan.itemId, issueKey: plan.issueKey, status: 'queued', step: 'prepare', reworks: 0, base: otherSha, plan };
   const pr: PR = { number: 1, baseRefName: night, headRefName: `alibi/${plan.itemId}`, headRefOid: fixSha,
     state: 'OPEN', isDraft: true, isCrossRepository: false, url: 'https://github.com/example/example/pull/1' };
@@ -48,10 +52,13 @@ export function openFakeItem(root: string) {
     prove: async () => [good],
     recheck: async () => [good],
     push: () => {},
-    open: () => ({ ...pr }),
+    open: (item, plan) => { calls.reviews.push(prReview('example', night, item, plan, clean)); return { ...pr }; },
+    review: (item, plan) => { calls.reviews.push(prReview('example', night, item, plan, clean)); },
+    clearRejection: () => { calls.cleared++; },
     pr: () => ({ ...pr }),
-    gate: async () => { calls.gates++; return gateResult('OK', fixSha, 'analysis-1', true); },
+    gate: async () => { calls.gates++; return { ok: true, sha: fixSha, analysisId: 'analysis-1' }; },
     reject: () => { calls.rejections++; pr.isDraft = true; },
+    draft: () => { pr.isDraft = true; },
     ready: () => { pr.isDraft = false; },
     merge: (_number, sha) => { calls.merges.push(sha); pr.state = 'MERGED'; },
     refresh: async () => { calls.refreshes++; return true; },
@@ -63,8 +70,8 @@ export function openFakeItem(root: string) {
   return {
     root, ops, pr, item, calls, logs, saved,
     close: () => ledger.close(),
-    run: () => runOne(omega, new Machine(ledger, ops, saved(), night, event => logs.push(event))),
-    restart() { ledger.close(); ledger = new Ledger(path); },
+    run: () => runOne(omega, new Machine(ledger, ops, saved(), night, event => logs.push(event), async ms => calls.backoff.push(ms))),
+    restart() { ledger.close(); ledger = new Ledger(path, clean); },
     update: (updates: Partial<Item>) => ledger.save(saved(), updates),
   };
 }

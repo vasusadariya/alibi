@@ -37,9 +37,9 @@ function list(root: string, issues: Issue[], clean: Clean): void {
   }));
 }
 
-async function select(key: string, ledger: Ledger, night: NightRun, sonar: Sonar, emit: Emit): Promise<Item | undefined> {
+async function select(key: string, ledger: Ledger, night: NightRun, emit: Emit): Promise<Item | undefined> {
   const { root, sha } = await night.checkout('item');
-  const issue = (await sonar.issues(night.branch)).find(row => row.key === key);
+  const issue = (await night.issues()).find(row => row.key === key);
   if (!issue) throw new Error('Issue key is not open on the saved night branch; run npm run issues');
   const info = describe(root, issue);
   const id = itemId(issue.rule, issue.file, info.name === '—' ? `issue:${key}` : info.name);
@@ -94,20 +94,21 @@ async function execute(name: string, argument: string | undefined, config: Retur
   }
   const github = new GitHub(config.target);
   const trees = new Trees(config);
-  const checks = new Checks(config);
+  const checks = new Checks(config, clean);
   const sonar = new Sonar(config);
   const lcov = (id: string) => join(folder, `${id}.lcov`);
   const night = new NightRun(date, { ledger, trees, checks, sonar, emit, lcov: join(folder, 'night.lcov') });
   try {
     if (name === 'issues') {
       const { root } = await night.checkout('list');
-      list(root, await sonar.issues(night.branch), clean);
+      list(root, await night.issues(), clean);
       return;
     }
-    const item = known ?? await select(argument!, ledger, night, sonar, emit);
+    const item = known ?? await select(argument!, ledger, night, emit);
     if (!item) return;
     if (known || item.step !== 'prepare') emit('resume', { item: item.id, step: item.step, reworks: item.reworks });
-    const ops = operations({ trees, checks, sonar, github, night: night.branch, lcov, clean, refresh: key => night.refresh(key) });
+    const ops = operations({ trees, checks, sonar, github, project: config.project, night: night.branch,
+      lcov, clean, refresh: key => night.refresh(key) });
     await runOne(join(folder, 'omega.sqlite'), new Machine(ledger, ops, item, night.branch, emit));
   } catch (error) {
     emit('run-error', { detail: message(error) });

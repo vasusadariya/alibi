@@ -8,7 +8,7 @@ export const issueSchema = z.object({
 export const planSchema = z.object({
   itemId: z.string().regex(/^[0-9a-f]{16}$/), issueKey: z.string().min(1), rule: z.string().min(1),
   file: z.string().min(1), line: z.number().int().positive(), functionName: z.string().min(1),
-  risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1),
+  risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1), message: z.string().min(1).optional(),
 });
 export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
 export const verdictSchema = z.object({

@@ -4,7 +4,9 @@ import { z } from 'zod';
 import { checkEnvFiles, childEnv } from './config.ts';
 import type { Config } from './config.ts';
 import type { Check } from './model.ts';
-import { checked, command, testCommand } from './process.ts';
+import { command, testCommand } from './process.ts';
+import { compilerFailure, evidence, testFailure } from './evidence.ts';
+import type { Clean } from './log.ts';
 
 const radarScripts = z.object({ scripts: z.object({
   test: z.literal('tsx --test --test-concurrency=1 tests/*.test.ts'),
@@ -14,8 +16,10 @@ const radarScripts = z.object({ scripts: z.object({
 export class Checks {
   readonly config: Config;
   readonly state: string;
-  constructor(config: Config) {
+  readonly clean: Clean;
+  constructor(config: Config, clean: Clean) {
     this.config = config;
+    this.clean = clean;
     this.state = join(config.home, '.alibi');
   }
   private env(root: string): NodeJS.ProcessEnv {
@@ -26,24 +30,23 @@ export class Checks {
   }
   async tests(root: string, witness?: string, lcov?: string) {
     radarScripts.parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));
-    const args = ['--test', '--test-concurrency=1'];
+    const args = ['--test', '--test-concurrency=1', '--test-reporter=tap', '--test-reporter-destination=stdout'];
     if (lcov) {
       rmSync(lcov, { force: true });
-      args.push('--experimental-test-coverage', '--test-reporter=tap', '--test-reporter-destination=stdout',
-        '--test-reporter=lcov', `--test-reporter-destination=${lcov}`);
+      args.push('--experimental-test-coverage', '--test-reporter=lcov', `--test-reporter-destination=${lcov}`);
     }
     args.push(witness ?? 'tests/*.test.ts');
     const result = await testCommand(join(root, 'node_modules', '.bin', 'tsx'), args, root, this.env(root), this.state, 120_000);
     if (result.code === null && !result.timedOut) throw new Error('Test process exited due to a signal');
     if (result.code === 0 && lcov && !/^SF:.+/m.test(readFileSync(lcov, 'utf8'))) throw new Error('Tests did not produce LCOV source records');
     const failed = result.code !== 0;
-    const detail = result.timedOut ? 'Test run timed out' : failed ? `Tests failed (exit ${result.code})` : 'Tests passed';
+    const detail = failed ? evidence(testFailure(result), this.clean, root) : 'Tests passed';
     return { name: lcov ? 'coverage tests' : witness ? 'witness tests' : 'full tests', ok: !failed, detail, caught: failed };
   }
   typecheck(root: string): Check {
     radarScripts.parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));
     const result = command('npm', ['run', 'typecheck'], root, this.env(root));
-    try { checked(result, 'Target typecheck'); return { name: 'typecheck', ok: true, detail: 'Typecheck passed' }; }
-    catch { return { name: 'typecheck', ok: false, detail: 'Target typecheck failed' }; }
+    const ok = result.code === 0;
+    return { name: 'typecheck', ok, detail: ok ? 'Typecheck passed' : evidence(compilerFailure(result), this.clean, root) };
   }
 }

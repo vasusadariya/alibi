@@ -5,6 +5,8 @@ import type { Sonar } from './sonar.ts';
 import type { Ledger } from './ledger.ts';
 import type { Emit } from './log.ts';
 import { nightBranch } from './model.ts';
+import { retryService } from './service.ts';
+import { evidence } from './evidence.ts';
 
 type NightDependencies = { trees: Trees; checks: Checks; sonar: Sonar; ledger: Ledger; emit: Emit; lcov: string };
 
@@ -20,6 +22,14 @@ export class NightRun {
   constructor(date: string, deps: NightDependencies) {
     this.date = date; this.branch = nightBranch(date); this.deps = deps;
   }
+  private service<T>(name: string, action: () => T | Promise<T>): Promise<T> {
+    return retryService(name, action, text => {
+      const data = { step: 'night branch', detail: evidence(text, this.deps.ledger.clean) };
+      this.deps.ledger.event(null, 'service retry', data);
+      this.deps.emit('service retry', data);
+    });
+  }
+  issues() { return this.service('list night issues', () => this.deps.sonar.issues(this.branch)); }
   async checkout(mode: 'list' | 'item' | 'refresh'): Promise<{ root: string; sha: string }> {
     const { trees, checks, sonar, ledger, emit, lcov } = this.deps;
     const state = ledger.night(this.date);
@@ -30,7 +40,7 @@ export class NightRun {
     };
     record('step-start', 'Prepare night branch');
     ledger.event(null, 'intent', { name: 'create or fetch night branch', branch: this.branch });
-    const sha = ensureNight(trees.target, this.branch);
+    const sha = await this.service('create or fetch night branch', () => ensureNight(trees.target, this.branch));
     const root = trees.open('night', sha);
     ledger.event(null, 'effect result', { name: 'open night branch worktree', sha });
     let coverage: string | undefined;
@@ -56,7 +66,7 @@ export class NightRun {
     if (mode !== 'item' || state.scanned !== sha || coverage) {
       record('step-start', 'Scan night branch and confirm LONG classification');
       ledger.event(null, 'intent', { name: 'scan night branch', sha });
-      await sonar.branch(root, sha, this.branch, coverage);
+      await this.service('scan night branch', () => sonar.branch(root, sha, this.branch, coverage));
       ledger.saveNight({ ...state, scanned: sha });
       ledger.event(null, 'effect result', { name: 'scan night branch', sha });
       record('step-end', 'Night branch scanned and confirmed LONG');
@@ -66,6 +76,6 @@ export class NightRun {
   }
   async refresh(key: string): Promise<boolean> {
     await this.checkout('refresh');
-    return this.deps.sonar.closed(this.branch, key);
+    return this.service('check issue closure', () => this.deps.sonar.closed(this.branch, key));
   }
 }

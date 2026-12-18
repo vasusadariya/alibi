@@ -6,7 +6,9 @@ import { message } from './log.ts';
 import type { Emit } from './log.ts';
 import { itemBranch, planSchema, terminal, verdictSchema } from './model.ts';
 import type { Check, Plan, PR } from './model.ts';
-import type { Gate } from './sonar.ts';
+import { evidence } from './evidence.ts';
+import { retryService } from './service.ts';
+import type { Pause } from './service.ts';
 
 export const maxReworks = 2;
 const edited = (ok: boolean, detail: string): Check => ({ name: 'Tirion edit', ok, detail });
@@ -19,9 +21,14 @@ export class Machine {
   readonly plan: Plan;
   readonly night: string;
   readonly emit: Emit;
-  constructor(ledger: Ledger, ops: Ops, item: Item, night: string, emit: Emit) {
+  readonly pause?: Pause;
+  constructor(ledger: Ledger, ops: Ops, item: Item, night: string, emit: Emit, pause?: Pause) {
     this.ledger = ledger; this.ops = ops; this.item = item;
-    this.plan = planSchema.parse(item.plan); this.night = night; this.emit = emit;
+    this.plan = planSchema.parse(item.plan); this.night = night; this.emit = emit; this.pause = pause;
+  }
+  service<T>(name: string, action: () => T | Promise<T>): Promise<T> {
+    return retryService(name, () => this.effect(name, action),
+      detail => this.record('service retry', { detail: evidence(detail, this.ledger.clean) }), this.pause);
   }
   record(event: string, data: Record<string, unknown>): void {
     this.ledger.event(this.item.id, event, data);
@@ -35,8 +42,9 @@ export class Machine {
       this.ledger.event(this.item.id, 'effect result', { name, ok: true });
       return result;
     } catch (error) {
-      this.ledger.event(this.item.id, 'effect result', { name, ok: false, detail: message(error) });
-      throw new Error(this.ledger.clean(message(error)));
+      const detail = evidence(message(error), this.ledger.clean);
+      this.ledger.event(this.item.id, 'effect result', { name, ok: false, detail });
+      throw new Error(detail);
     }
   }
   async step(step: Step, attempt?: number): Promise<void> {
@@ -53,7 +61,7 @@ export class Machine {
   }
   verdict(stage: 'witness' | 'fix' | 'gate', checks: Check[]): boolean {
     const failed = checks.filter(check => !check.ok);
-    const explanation = this.ledger.clean(failed.length ? failed.map(check => check.detail).join('; ') : `${stage} checks passed`);
+    const explanation = evidence(failed.length ? failed.map(check => check.detail).join('\n') : `${stage} checks passed`, this.ledger.clean);
     const verdict = verdictSchema.parse({ itemId: this.plan.itemId, stage, ok: failed.length === 0, checks, explanation });
     this.record('handoff', { verdict });
     if (verdict.ok) return true;
@@ -62,7 +70,7 @@ export class Machine {
       this.save({ step: stage === 'witness' ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation,
         fixBase: this.item.fixSha ?? this.item.fixBase, fixBaseBlob: this.item.fixBlob ?? this.item.fixBaseBlob,
         fixBlob: undefined, fixSha: undefined, gatedSha: undefined, analysisId: undefined,
-        mergeStarted: false });
+        mergeStarted: false, gateResult: undefined, fixChecks: undefined });
       this.record('retry', { detail: explanation, reworks: this.item.reworks });
     }
     return false;
@@ -104,7 +112,7 @@ export class Machine {
   }
   async prove(): Promise<void> {
     const checks = this.item.existingChecks ?? await this.effect('prove witness', () => this.ops.prove(this.item, this.plan));
-    if (this.verdict('witness', checks)) this.save({ status: 'witnessed', step: 'fix' });
+    if (this.verdict('witness', checks)) this.save({ witnessChecks: checks, status: 'witnessed', step: 'fix' });
   }
   async fix(): Promise<void> {
     const check = await this.edit('fix');
@@ -114,91 +122,93 @@ export class Machine {
   }
   async recheck(): Promise<void> {
     const checks = await this.effect('recheck fix', () => this.ops.recheck(this.item, this.plan));
-    if (this.verdict('fix', checks)) this.save({ step: 'gate' });
+    if (this.verdict('fix', checks)) this.save({ fixChecks: checks, step: 'gate' });
   }
   validatePR(pr: PR): void {
     if (pr.isCrossRepository || pr.baseRefName !== this.night || pr.headRefName !== itemBranch(this.plan) ||
         (this.item.pr !== undefined && pr.number !== this.item.pr)) throw new Error('Unexpected PR identity');
   }
-  async gateReject(detail: string, pr?: PR): Promise<void> {
-    if (pr?.state === 'OPEN') {
-      this.validatePR(pr);
-      await this.effect('leave rejected draft', () => this.ops.reject(pr));
-    }
-    this.verdict('gate', [gateCheck(false, detail)]);
+  private readPR(number: number): PR {
+    const pr = this.ops.pr(number);
+    this.validatePR(pr);
+    return pr;
+  }
+  private async requireOpenHead(pr: PR, sha: string): Promise<void> {
+    if (pr.state === 'OPEN' && pr.headRefOid === sha) return;
+    if (pr.state === 'OPEN' && !pr.isDraft) await this.service('restore draft after head move', () => this.ops.draft(pr));
+    throw new Error('PR head moved or PR closed; stopped without merging or spending a rework');
   }
   async gate(): Promise<void> {
-    let pr: PR | undefined;
-    let result: Gate;
-    try {
-      if (!this.item.fixSha) {
-        const fixSha = await this.effect('commit verified fix', () => this.ops.fixCommit(this.item, this.plan));
-        this.save({ fixSha });
+    const { item, plan, ops } = this;
+    if (!item.fixSha) this.save({ fixSha: await this.effect('commit verified fix', () => ops.fixCommit(item, plan)) });
+    const sha = item.fixSha!;
+    if (!item.pr || !item.gateResult) {
+      await this.service('push verified fix', () => ops.push(item, plan));
+      if (!item.pr) {
+        const opened = await this.service('open or reuse draft', () => ops.open(item, plan));
+        this.validatePR(opened);
+        this.save({ pr: opened.number });
       }
-      await this.effect('push verified fix', () => this.ops.push(this.item, this.plan));
-      const published = await this.effect('open or reuse draft', () => this.ops.open(this.plan));
-      this.validatePR(published);
-      this.save({ pr: published.number });
-      const current = this.ops.pr(published.number);
-      this.validatePR(current);
-      pr = current;
-      if (pr.state !== 'OPEN' || !pr.isDraft || pr.headRefOid !== this.item.fixSha) {
-        result = { ok: false, detail: 'Expected an open draft at the exact fix commit' };
-      } else result = await this.effect('scan exact PR commit', () => this.ops.gate(this.item, this.plan, current));
-    } catch (error) {
-      result = { ok: false, detail: message(error) };
     }
-    if (!result.ok || result.sha !== this.item.fixSha || !result.analysisId) {
-      if (!pr && this.item.pr !== undefined) {
-        const current = this.ops.pr(this.item.pr);
-        this.validatePR(current);
-        pr = current;
-      }
-      await this.gateReject(result.ok ? 'Gate response did not match the fix commit' : result.detail, pr);
+    const number = item.pr!;
+    const pr = await this.service('read PR for gate', () => this.readPR(number));
+    await this.requireOpenHead(pr, sha);
+    if (!pr.isDraft) throw new Error('Expected a draft PR for the gate');
+    if (!item.gateResult) {
+      const result = await this.service('scan exact PR commit', async () => {
+        const verdict = await ops.gate(item, plan, pr);
+        if (verdict.sha !== sha || !verdict.analysisId) throw new Error('Gate response did not match the fix commit');
+        return verdict.ok ? verdict : { ...verdict, detail: evidence(verdict.detail, this.ledger.clean) };
+      });
+      this.save({ gateResult: result });
+      this.record('gate result', result);
+    }
+    const result = item.gateResult!;
+    if (result.sha !== sha || !result.analysisId) throw new Error('Saved gate verdict does not match the fix commit');
+    const current = await this.service('confirm PR head after gate', () => this.readPR(number));
+    await this.requireOpenHead(current, sha);
+    await this.service('update PR review', () => ops.review(item, plan, current));
+    if (!result.ok) {
+      const latest = await this.service('leave rejected draft', () => {
+        const draft = this.readPR(number);
+        if (draft.state === 'OPEN' && draft.headRefOid === sha) ops.reject(draft);
+        return draft;
+      });
+      await this.requireOpenHead(latest, sha);
+      this.verdict('gate', [gateCheck(false, result.detail)]);
       return;
     }
-    this.record('gate result', { sha: result.sha, analysisId: result.analysisId, ok: true });
+    await this.service('remove stale rejection label', () => ops.clearRejection(number));
     this.verdict('gate', [gateCheck(true, 'Scanner and exact-analysis API both returned OK')]);
     this.save({ gatedSha: result.sha, analysisId: result.analysisId, status: 'gated', step: 'merge' });
   }
   async merge(): Promise<void> {
     const { pr, gatedSha } = this.item;
     if (!pr || !gatedSha || gatedSha !== this.item.fixSha || !this.item.analysisId) throw new Error('No exact-commit gate authorization');
-    const read = () => {
-      const current = this.ops.pr(pr);
-      this.validatePR(current);
-      return current;
-    };
-    let current = read();
-    if (current.state === 'MERGED') {
-      if (!this.item.mergeStarted || current.headRefOid !== gatedSha) throw new Error('Unexpected externally merged PR');
-      this.record('merge reconciled', { pr, sha: gatedSha });
-    } else {
-      if (current.state !== 'OPEN' || current.headRefOid !== gatedSha) {
-        await this.gateReject('PR head moved or PR closed after the gate; no merge', current);
-        return;
-      }
-      if (current.isDraft) await this.effect('mark PR ready', () => this.ops.ready(pr));
-      current = read();
-      if (current.state !== 'OPEN' || current.headRefOid !== gatedSha || current.isDraft) {
-        await this.gateReject('PR changed after marking ready; no merge', current);
-        return;
-      }
-      this.save({ mergeStarted: true });
-      try { await this.effect('squash merge exact SHA', () => this.ops.merge(pr, gatedSha)); }
-      catch (error) {
-        current = read();
-        if (current.state === 'OPEN' && current.headRefOid !== gatedSha) {
-          await this.gateReject('PR head moved during merge; no merge', current);
-          return;
-        }
-        throw error;
-      }
-      current = read();
-      if (current.state !== 'MERGED' || current.headRefOid !== gatedSha) throw new Error('GitHub has not confirmed the exact-commit merge');
+    const current = await this.service('squash merge exact SHA', () => this.tryMerge(pr, gatedSha));
+    if (current.state !== 'MERGED') await this.requireOpenHead(current, gatedSha);
+    if (current.state !== 'MERGED' || current.headRefOid !== gatedSha || !this.item.mergeStarted) {
+      throw new Error('GitHub has not confirmed an Alibi merge of the exact commit');
     }
     this.save({ outcome: 'merged', step: 'close' });
     this.record('merged on GitHub', { pr, sha: gatedSha, url: current.url });
+  }
+  private tryMerge(number: number, sha: string): PR {
+    let pr = this.readPR(number);
+    if (pr.state === 'MERGED') {
+      if (this.item.mergeStarted && pr.headRefOid === sha) this.record('merge reconciled', { pr: number, sha });
+      return pr;
+    }
+    if (pr.state !== 'OPEN' || pr.headRefOid !== sha) return pr;
+    if (pr.isDraft) this.ops.ready(number);
+    pr = this.readPR(number);
+    if (pr.state !== 'OPEN' || pr.headRefOid !== sha) return pr;
+    if (pr.isDraft) throw new Error('PR is still a draft after marking ready');
+    this.save({ mergeStarted: true });
+    this.ops.merge(number, sha);
+    const merged = this.readPR(number);
+    if (merged.state === 'OPEN' && merged.headRefOid === sha) throw new Error('GitHub did not confirm the merge');
+    return merged;
   }
   async close(): Promise<void> {
     const { outcome } = this.item;
