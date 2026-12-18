@@ -1,0 +1,24 @@
+{
+  "name": "alibi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "issues": "node --experimental-strip-types src/cli.ts issues",
+    "item": "node --experimental-strip-types src/cli.ts item",
+    "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.5.0",
+    "typescript": "5.9.3",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@sonar/scan": "5.1.0",
+    "@types/node": "22.19.11"
+  }
+}

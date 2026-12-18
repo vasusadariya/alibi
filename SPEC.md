@@ -13,6 +13,7 @@ This file is the source of truth. Tirion writes the code from it. If something h
 5. Run logs are append-only and are never edited.
 6. Tests run only against a local database. Refuse to start if the database host is not `localhost` or `127.0.0.1`, because the target's tests truncate tables. Read `TEST_DATABASE_URL`, check its host, then pass it to child processes as both `DATABASE_URL` and `DIRECT_URL`. Ignore any inherited value of those two. Also refuse to start if the target checkout contains `.env.local` or `.env.test`, because Radar's tests load those files by themselves.
 7. Secrets come from environment variables. They never reach Tirion, the logs or git.
+8. Tests share one database. Run only one test process at a time, including during mutation checks and across Alibi commands.
 
 ## 2. The crew
 
@@ -36,7 +37,9 @@ type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean
 
 ## 3. One item, start to finish
 
-Each item is one Omega workflow run with `threadId = itemId`.
+Each item is one Omega workflow run with `threadId = itemId`. Before the first item, run the full test suite and typecheck on the night branch. If either fails, stop and report a baseline failure, not an item rejection.
+
+Put Alibi's worktrees in `WORKTREE_DIR`, a folder next to `TARGET_REPO`, outside both repositories. Symlink the target checkout's `node_modules` into each worktree, including the throwaway mutant worktree. Radar ignores this link.
 
 1. **prepare**: create a worktree on branch `alibi/<itemId>` from the current night branch. The night branch is named `branch-night-<date>`; section 6 explains why that name matters.
 2. **pin**: Tirion writes a witness test in `tests/alibi-<itemId>.test.ts` that records current behaviour. Keep it directly in `tests/`, because Radar's test command does not look in subfolders. Skip this if existing tests already pass step 3.
@@ -46,10 +49,10 @@ Each item is one Omega workflow run with `threadId = itemId`.
 4. **fix**: Tirion fixes the issue without touching the witness.
 5. **recheck**: the witness file's hash is unchanged, the full test suite and typecheck pass, the mutation check still passes, and the diff guard passes (section 4).
 6. **gate**: commit, push, open a **draft** PR into the night branch, scan it, and read the gate.
-7. **merge**: if the gate is `OK`, mark the PR ready and squash-merge it into the night branch. Otherwise leave the PR as a draft, labelled `alibi-rejected`.
+7. **merge**: if the gate is `OK`, mark the PR ready and squash-merge it into the night branch with `gh pr merge --squash --match-head-commit <sha>`, where `<sha>` is the scanned commit. Do not merge if the head moved. Otherwise leave the PR as a draft, labelled `alibi-rejected`.
 8. **close**: record the result and remove the worktree.
 
-A rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's explanation, at most 2 times per item. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
+A rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's explanation, at most 2 times per item. Persist the rework count in the ledger so a restart cannot reset it. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
 
 ### Mutants
 Use the TypeScript compiler API to find the function containing the issue, then apply one change at a time: swap `===`/`!==`, `&&`/`||`, `<`/`>=`, `>`/`<=`, and negate `if` and ternary conditions. Spread the picks across the function. A test timeout counts as caught. List survivors in the log.
@@ -87,7 +90,7 @@ tirion --prompt "<the full concrete task>" --mode build --access workspace --pro
 
 - The target project uses scanner-based analysis. Automatic Analysis is **off** for it.
 - **Name the night branch `branch-night-<date>`.** SonarQube treats names matching `(branch|release)-.*` as long-lived, which means it tracks every issue on the branch. Any other name is short-lived and reports only new issues, so we could never confirm that an old issue was closed. The type is fixed at the first scan. After that scan, check through the API that the type is `LONG`, and stop if it is not.
-- Scan the night branch when it is created and after every merge, so each PR is compared with fresh results. Its own gate may say "not computed" after the first scan. That is fine, because the PR gates decide merges.
+- Scan the night branch when it is created and after every merge, so each PR is compared with fresh results. Do not set `sonar.qualitygate.wait` on night branch scans; their gate may be "not computed". Use that setting only for PR scans, whose gates decide merges.
 - Take tonight's issues from the **night branch** scan, not from `main`, so that issue keys match later.
 - Install `@sonar/scan` 5.1.0 as a dev dependency. Its executable is `sonar-scanner-npm`.
 - Scan each PR with `sonar.pullrequest.key`, `sonar.pullrequest.branch`, `sonar.pullrequest.base` and `sonar.qualitygate.wait=true`.
@@ -106,6 +109,8 @@ Two SQLite files in `.alibi/`, which is git-ignored:
 
 Item states: `queued → claimed → witnessed → fixed → gated → merged`, or `dropped`, or `skipped`.
 
+Set the run date when a night starts, store it in the ledger, and reuse it on restart. A resume after midnight must use the original night branch.
+
 Facts about Omega 1.5.0, checked by killing a small test workflow:
 - Calling `runWorkflow` again with the same `threadId` resumes a killed run. Finished steps do not run again.
 - **The step that was running does run again**, so every step must be safe to repeat.
@@ -120,7 +125,7 @@ Make each side effect safe to repeat:
 | Tirion edit | Is there a recorded commit for this stage? | Skip, or reset the worktree and redo it |
 | Push | Does the remote already have this commit? | Skip, or push |
 | PR | `gh pr list --head alibi/<itemId> --state all` | Reuse, or create |
-| Merge | Is the PR already `MERGED`? | Record it, or merge |
+| Merge | Is the PR already `MERGED`? | Reconcile the merged PR into the ledger without another merge, or merge the exact gated head |
 | Report | Does tonight's report exist? | Write a temp file and rename it over the old one |
 
 Write the intent to the ledger before each effect and the result after it.
@@ -159,6 +164,7 @@ Code fills in every number and link from the ledger. The model writes only the o
 | Variable | Use |
 |---|---|
 | `TARGET_REPO` | Path to the target checkout |
+| `WORKTREE_DIR` | Folder next to `TARGET_REPO` for Alibi's worktrees (default: `alibi-worktrees`) |
 | `SONAR_TOKEN`, `SONAR_ORG`, `SONAR_PROJECT_KEY` | SonarQube Cloud |
 | `ALIBI_MODEL` | Omega model as `vendor:model`, plus that vendor's key variable |
 | `TEST_DATABASE_URL` | Local throwaway Postgres only |
