@@ -52,7 +52,7 @@ test('the refactor checks the original plus new and changed helpers but not unch
     'function added(x: number) { return x > 0 && x < 10 && changed(x); }',
   ].join('\n');
   const mutants = refactoredMutants(plan, original, update);
-  assert.equal(mutants.length, 6);
+  assert.equal(mutants.length, 17);
   assert.ok(mutants.some(mutant => mutant.label.startsWith('line 1:')));
   assert.ok(mutants.some(mutant => mutant.label.startsWith('line 3:')));
   assert.ok(mutants.some(mutant => mutant.label.startsWith('line 4:')));
@@ -63,7 +63,7 @@ test('lookup-table recheck falls back to witness and full suite; initial proof d
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'alibi-lookup-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const original = 'function score(x: number) { if (x === 0) return 1; return x === 1 ? 2 : 3; }';
-  const lookup = 'function score(x: number) { return ({0: 1, 1: 2} as Record<number, number>)[x] ?? 3; }';
+  const lookup = 'function score(x: number) { consume(x); }';
   writeFileSync(join(root, plan.file), lookup);
   const noMutation = async () => assert.fail('No eligible mutations');
   assert.equal((await mutationCheck(root, plan, noMutation)).ok, false);
@@ -76,7 +76,7 @@ test('an unchanged anonymous callback is still selected when its original line m
   const source = 'xs.map(x => { if (x > 0 && x < 4) return 1; return 0; });';
   const relocated = `// added documentation\n\n${source}`;
   const mutants = refactoredMutants({ ...plan, functionName: '<anonymous:1>' }, source, relocated);
-  assert.equal(mutants.length, 4);
+  assert.equal(mutants.length, 12);
   assert.ok(mutants.every(mutant => mutant.label.startsWith('line 3:')));
 });
 

@@ -7,8 +7,9 @@ import { checked, command } from './process.ts';
 import type { Review } from './pr-review.ts';
 
 const fields = 'number,url,headRefName,headRefOid,baseRefName,isDraft,state,isCrossRepository';
-export function squashArgs(pr: number, sha: string): string[] {
-  return ['pr', 'merge', String(pr), '--squash', '--match-head-commit', shaSchema.parse(sha)];
+export function squashArgs(pr: number, sha: string, review: Review): string[] {
+  return ['pr', 'merge', String(pr), '--squash', '--match-head-commit', shaSchema.parse(sha),
+    '--subject', review.title, '--body', review.body];
 }
 
 export class GitHub {
@@ -92,7 +93,7 @@ export class GitHub {
     if (opened.state !== 'OPEN' || !opened.isDraft) throw new Error('Night PR is not an open draft; left unchanged');
     return opened.url;
   }
-  merge(pr: number, sha: string): void {
-    this.gh(...squashArgs(pr, sha));
+  merge(pr: number, sha: string, review: Review): void {
+    this.gh(...squashArgs(pr, sha, review));
   }
 }

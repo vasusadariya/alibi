@@ -80,8 +80,10 @@ test('date and night branch are unchanged on restart after midnight', t => {
 
 test('GitHub squash command always includes the gated head SHA', () => {
   const sha = 'a'.repeat(40);
-  assert.deepEqual(squashArgs(2, sha), ['pr', 'merge', '2', '--squash', '--match-head-commit', sha]);
-  assert.throws(() => squashArgs(2, 'HEAD'));
+  const proof = { title: 'typescript:S4624: hunter', body: 'Exact gate OK; 8 of 8 caught' };
+  assert.deepEqual(squashArgs(2, sha, proof), ['pr', 'merge', '2', '--squash', '--match-head-commit', sha,
+    '--subject', proof.title, '--body', proof.body]);
+  assert.throws(() => squashArgs(2, 'HEAD', proof));
 });
 
 test('a changed witness no longer matches its recorded hash', t => {
@@ -105,7 +107,7 @@ test('mutation check rejects a weak test and passes a strong one, restoring sour
   const file = join(root, plan.file);
   const source = 'function accept(x: number) { return x > 1 && x < 5 && x !== 3; }';
   writeFileSync(file, source);
-  assert.equal(inspect(root, plan).mutants.length, 5);
+  assert.equal(inspect(root, plan).mutants.length, 10);
   const run = (inputs: number[]) => async () => {
     const body = readFileSync(file, 'utf8').match(/\{(.*)\}/)?.[1];
     const actual = new Function('x', body!);
@@ -118,6 +120,6 @@ test('mutation check rejects a weak test and passes a strong one, restoring sour
   assert.equal(readFileSync(file, 'utf8'), source);
   const strong = await mutationCheck(root, plan, run([0, 1, 2, 3, 4, 5, 6]));
   assert.equal(strong.ok, true);
-  assert.match(strong.detail, /5 of 5 caught/);
+  assert.match(strong.detail, /8 of 8 caught/);
   assert.equal(readFileSync(file, 'utf8'), source);
 });

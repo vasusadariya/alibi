@@ -10,6 +10,7 @@ export type Item = {
   id: string; issueKey: string; status: Status; step: Step; reworks: number;
   plan?: Plan; reason?: string; outcome?: Outcome; base?: string;
   witnessSha?: string; witnessHash?: string; existingChecks?: Check[];
+  pinBase?: string; priorFixHead?: string; pushedHeads?: string[];
   fixBase?: string; fixBaseBlob?: string; fixBlob?: string; fixSha?: string; pr?: number; gatedSha?: string; analysisId?: string;
   date?: string; issueKeys?: string[]; closures?: Record<string, boolean>;
   issueClosed?: boolean; branchRefreshed?: boolean; mergeStarted?: boolean;

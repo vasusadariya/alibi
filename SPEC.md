@@ -64,6 +64,17 @@ Use the TypeScript compiler API to find the function containing the issue, then 
 ### What to skip
 In v1, skip `.tsx` files, test files, generated files, and functions that yield fewer than 3 mutants. Record each skip with its reason.
 
+### Live-trial follow-up
+
+- Before a night begins, validate the absolute executable `TIRION_BINARY`, `ALIBI_MODEL` and its provider key, GitHub sign-in, the SonarQube token, and connectivity to the validated local test database. Fail before launching a worker.
+- After a push, allow 60 seconds for the PR to show the expected commit. Earlier pushed job commits mean propagation is pending. An unknown SHA or a closed PR stops the job; a propagation timeout blocks it without spending a code rework. Squash with an explicit rule/name title and proof body, keeping the exact-head guard.
+- The Planner gives a one-sentence preservation note naming inputs and outputs. Use Omega structured output when supported, validate the final plan strictly, and tell attempt two why attempt one failed. Log redacted model errors. The Verifier is told which file may change and what its stage's failures mean. For permission refusals, give fixed file-tool-only advice without a model call.
+- A gate rejection for `new_coverage` alone returns to the witness step with uncovered-line evidence. Re-prove the extended witness against old code, then redo fix, verification and gate while preserving the PR branch history and rework limit.
+- Allowlisted type-only rules (initially `typescript:S6759`) group `.ts` and `.tsx` findings by rule and file. They need byte-identical emitted JavaScript before and after, passing suite and typecheck, and an exact-commit passing gate, but no mutants. Drop immediately if emit differs. Record the proof in the PR, squash body and report.
+- Also mutate binary `+`/`-`, numeric literals by one, booleans, eligible calls in method chains, and returned expressions to `null` or an empty string. The existing count and catch thresholds still apply.
+- After a test timeout, wait up to 30 seconds for its process group to exit. Do not start another test while it remains alive; failure to drain is a failed job check, not a worker crash or a caught mutant.
+- List dropped jobs with short reasons, log full evidence, and count never-started queued jobs rather than listing them individually.
+
 ## 4. Diff guard
 
 Reject the change if any of these is true:
@@ -139,10 +150,10 @@ Write the intent to the ledger before each effect and the result after it.
 
 - `npm run night` starts a supervisor, which runs the crew and restarts it after a crash with backoff, up to 10 times.
 - Wrap it in `caffeinate -i` on macOS so the Mac does not sleep. A launchd job can start it on a schedule.
-- `npm run night -- --hours N --max-items N` optionally overrides the default 6.5-hour window and 30-job cap for a new night. Resume the saved queue. Plan initially and again only for newly discovered eligible jobs; retain the saved order of existing jobs. Before claiming each job, refresh its current findings, source and mutants. Mark vanished queued jobs `resolved by another fix`.
+- `npm run night -- --hours N --max-items N` optionally overrides the default 6.5-hour window and 80-job cap for a new night. Resume the saved queue. Plan initially and again only for newly discovered eligible jobs; retain the saved order of existing jobs. Before claiming each job, refresh its current findings, source and mutants. Mark vanished queued jobs `resolved by another fix`.
 - Rescan after each job, then refresh the queue. When there is no work on the configured target, log `idle` and rescan every 15 minutes. Start no new job after the deadline; give the current job at most 30 additional minutes, stopping at a safe step. Do not start further outage retries after the deadline.
 - On a later date, finalize an expired older night first. Reconcile known merges, close remaining unfinished jobs as `carried over`, and write the old report before starting the new night.
-- Brakes, all in config: 30 jobs, 120 Tirion launches, 900 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
+- Brakes, all in config: 80 jobs, 200 Tirion launches, 900 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
 
 ## 9. Logs and Morning Report
 
@@ -177,7 +188,7 @@ Code fills in every number and link from the ledger. The model writes only the o
 | `SONAR_TOKEN`, `SONAR_ORG`, `SONAR_PROJECT_KEY` | SonarQube Cloud |
 | `TIRION_BINARY` | Trusted absolute path to the installed Tirion executable; Alibi does not look it up on `PATH` |
 | `ALIBI_MODEL` | Omega model as `vendor:model`, plus that vendor's key variable |
-| `TEST_DATABASE_URL` | Local throwaway Postgres only |
+| `TEST_DATABASE_URL` | Local throwaway Postgres only; night preflight uses the `psql` client on `PATH` |
 | `DISCORD_WEBHOOK_URL` | Optional |
 
 `npm run watch` follows the current run log in readable form without writing state or controlling the worker. It is safe to close.

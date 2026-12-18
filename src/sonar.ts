@@ -1,10 +1,10 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { childEnv } from './config.ts';
 import type { Config } from './config.ts';
-import { cleanHead } from './git.ts';
+import { cleanHead, git } from './git.ts';
 import { issueSchema } from './model.ts';
 import type { Issue, PR } from './model.ts';
 import { command } from './process.ts';
@@ -21,7 +21,7 @@ const rawIssue = z.object({ key: z.string(), rule: z.string().optional(), compon
   line: z.number().int().positive().nullable().optional(), message: z.string().optional(), status: z.string().optional(),
   textRange: z.object({ startLine: z.number().int().positive(), startOffset: z.number().int().nonnegative() }).optional() });
 const issuesSchema = z.object({ issues: z.array(rawIssue), paging: z.object({ total: z.number().int().nonnegative() }) });
-export type Gate = { sha: string; analysisId: string } & ({ ok: true } | { ok: false; detail: string });
+export type Gate = { sha: string; analysisId: string } & ({ ok: true } | { ok: false; detail: string; coverageOnly?: boolean });
 type ScannerGate = 'passed' | 'failed' | 'unknown';
 
 export function gateDecision(status: string, scanner: ScannerGate): boolean {
@@ -35,6 +35,29 @@ export function gateEvidence(conditions: z.infer<typeof conditionSchema>[], issu
     `${condition.metricKey}: ${condition.actualValue ?? '—'} (${condition.comparator ?? 'threshold'} ${condition.errorThreshold ?? '—'})`);
   return ['Exact analysis gate: ERROR', `Failed conditions: ${failed.join('; ') || 'none returned'}`,
     `New open PR issues (${issues.length}):`, ...issues.map(issue => `${issue.rule} ${issue.file}:${issue.line ?? '—'} — ${issue.message}`)].join('\n');
+}
+
+export function coverageOnly(conditions: z.infer<typeof conditionSchema>[]): boolean {
+  const failures = conditions.filter(condition => condition.status === 'ERROR');
+  return failures.length === 1 && failures[0].metricKey === 'new_coverage';
+}
+
+export function uncoveredChanges(root: string, file: string, diff: string, lcov: string): number[] {
+  const ranges = [...diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)]
+    .map(([, start, count]) => [Number(start), Number(count ?? 1)]);
+  const missed = new Set<number>();
+  let matches = false;
+  for (const record of lcov.split(/\r?\n/)) {
+    if (record.startsWith('SF:')) matches = resolve(root, record.slice(3)) === resolve(root, file);
+    if (record === 'end_of_record') matches = false;
+    if (!matches) continue;
+    const line = /^DA:(\d+),0(?:,|$)/.exec(record) ?? /^BRDA:(\d+),\d+,\d+,(?:0|-)$/.exec(record);
+    if (line) {
+      const n = Number(line[1]);
+      if (ranges.some(([start, count]) => n >= start && n < start + count)) missed.add(n);
+    }
+  }
+  return [...missed].sort((a, b) => a - b);
 }
 
 export function scanRefArgs(ref: string, pr?: PR): string[] {
@@ -106,7 +129,7 @@ export class Sonar {
     if (!type) throw new Error(`${name} has no SonarQube branch analysis yet`);
     if (type !== 'LONG') throw new Halt(`${name} is not a LONG SonarQube branch`);
   }
-  async gate(root: string, sha: string, pr: PR, lcov: string): Promise<Gate> {
+  async gate(root: string, sha: string, pr: PR, lcov: string, change?: { base: string; file: string }): Promise<Gate> {
     if (pr.headRefOid !== sha) throw new Error('PR head does not match scan commit');
     if (!/^SF:.+/m.test(readFileSync(lcov, 'utf8'))) throw new Error('Missing LCOV records for verified fix');
     const scan = await this.scan(root, sha, lcov, pr.headRefName, pr);
@@ -114,7 +137,19 @@ export class Sonar {
     const analysis = { sha, analysisId: scan.analysisId };
     if (gateDecision(projectStatus.status, scan.scanner)) return { ...analysis, ok: true };
     const issues = await this.openIssues({ pullRequest: String(pr.number) });
-    return { ...analysis, ok: false, detail: gateEvidence(projectStatus.conditions, issues) };
+    const onlyCoverage = coverageOnly(projectStatus.conditions);
+    let lines = '';
+    if (onlyCoverage && change) {
+      const diff = git(root, '--literal-pathspecs', 'diff', '--unified=0', '--no-ext-diff', change.base, sha, '--', change.file);
+      const missed = uncoveredChanges(root, change.file, diff, readFileSync(lcov, 'utf8'));
+      lines = `\nUncovered changed lines or branches in the rejected fix (${change.file}): ${missed.join(', ') || 'no matching LCOV records'}. Exercise the corresponding behavior against the old code.`;
+      if (missed.length) {
+        const source = readFileSync(resolve(root, change.file), 'utf8').split(/\r?\n/);
+        lines += '\n' + missed.slice(0, 8).map(line => `${line}: ${source[line - 1]?.trim().slice(0, 120) ?? ''}`).join('\n');
+      }
+    }
+    const detail = gateEvidence(projectStatus.conditions, issues).replace('\nNew open PR issues', `${lines}\nNew open PR issues`);
+    return { ...analysis, ok: false, coverageOnly: onlyCoverage, detail };
   }
   issues(branch: string): Promise<Issue[]> { return this.openIssues({ branch }); }
   private async openIssues(ref: { branch: string } | { pullRequest: string }): Promise<Issue[]> {

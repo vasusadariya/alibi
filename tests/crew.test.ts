@@ -23,6 +23,9 @@ test('planner accepts plain JSON or one complete JSON fence, without relaxing va
   for (const text of [json, `\n\`\`\`JSON\r\n${json}\r\n\`\`\`\n`, `\`\`\`\n${json}\n\`\`\``]) {
     assert.deepEqual(validatePlan(text, ['a', 'b']), rows);
   }
+  assert.deepEqual(validatePlan(JSON.stringify({ plan: rows }), ['a', 'b']), rows);
+  assert.throws(() => validatePlan(JSON.stringify({ plan: rows, extra: true }), ['a', 'b']), /Invalid answer schema/);
+  assert.throws(() => validatePlan(JSON.stringify({ plan: [{ ...rows[0], preserve: true }] }), ['b']), /invalid_type/);
   const fence = `\`\`\`json\n${json}\n\`\`\``;
   for (const text of [`Here is the plan:\n${fence}`, `${fence}\nDone`, `${fence}\n${fence}`, fence.slice(0, -3)]) {
     assert.throws(() => validatePlan(text, ['a', 'b']), /Invalid JSON/);
@@ -43,13 +46,14 @@ test('planner logs a bounded redacted rejected answer, then falls back after a t
     assert.match(input, /typescript:S1.*Finding a|Finding a.*typescript:S1/);
     assert.match(input, /mutantCount.*const score|mutantCount.*if \(x/);
     if (++calls === 1) return rejected;
+    assert.match(input, /Previous attempt rejected: Unknown or duplicate job/);
     throw new Error(`provider failure ${secret}`);
   }, 'test', clean, f.emit);
   assert.equal(calls, 2);
   assert.deepEqual(f.logs.filter(row => row.event === 'agent step-error'), [
     { event: 'agent step-error', agent: 'planner', attempt: 1, detail: 'Unknown or duplicate job',
       preview: clean(rejected).slice(0, 300) },
-    { event: 'agent step-error', agent: 'planner', attempt: 2, detail: 'Model failed' },
+    { event: 'agent step-error', agent: 'planner', attempt: 2, detail: 'Model failed: provider failure [redacted]' },
   ]);
   assert.doesNotMatch(JSON.stringify(f.logs), new RegExp(secret));
   assert.deepEqual(plan.map(row => row.itemId), jobs.map(job => job.id));
@@ -87,11 +91,48 @@ test('both roles run as real Omega agent steps against an in-memory model provid
   const provider: ModelProvider = { id: 'fake:local', supports: ['text'], async generate(request) {
     const messages = JSON.stringify(request.messages);
     assert.match(messages, /payload-for-test/);
+    if (messages.includes('Order the supplied jobs')) {
+      assert.match(messages, /0123456789abcdef/);
+      assert.match(messages, /one sentence naming the inputs and outputs/);
+    } else {
+      assert.match(messages, /surviving mutant means the test is too weak/);
+    }
     return { content: messages.includes('Order the supplied jobs') ? 'plan answer' : 'advice answer' };
   } };
   const ask = omegaCrew(join(f.root, 'omega.sqlite'), provider.id, provider);
   assert.equal(await ask('planner', 'test-plan', 'payload-for-test'), 'plan answer');
   assert.equal(await ask('verifier', 'test-advice', 'payload-for-test'), 'advice answer');
+});
+
+test('planner retries with the specific preservation type error', async t => {
+  const f = fakeNight(t);
+  const jobs = makeJobs(f.root, [finding('a')]);
+  const row = answer(jobs[0].id);
+  let calls = 0;
+  await orderJobs(jobs, async (_role, _thread, input) => {
+    if (++calls === 1) return JSON.stringify({ plan: [{ ...row, preserve: true }] });
+    assert.match(input, /Previous attempt rejected: .*preserve must be a string/);
+    return JSON.stringify({ plan: [row] });
+  }, 'test', text => text, f.emit);
+  assert.equal(calls, 2);
+  assert.ok(!f.logs.some(row => row.event === 'planner fallback'));
+});
+
+test('Omega preserves the model provider failure, and the Verifier receives its edit scope', async t => {
+  const { root, emit } = fakeNight(t);
+  const provider: ModelProvider = { id: 'fake:offline', supports: ['text'], async generate() {
+    throw new Error('provider refused test request');
+  } };
+  const ask = omegaCrew(join(root, 'omega.sqlite'), provider.id, provider);
+  await assert.rejects(ask('planner', 'failure', 'input'), /provider refused test request/);
+  const witness = { ...verdict, stage: 'witness' as const, explanation: '2 survivors' };
+  await explainRejection(witness, async (_role, _thread, text) => {
+    const input = JSON.parse(text);
+    assert.equal(input.stage, 'witness');
+    assert.equal(input.editableFile, 'tests/alibi.test.ts');
+    assert.equal(input.evidence, '2 survivors');
+    return '{"advice":"Add test assertions for both survivors."}';
+  }, 'test', text => text, emit, 'tests/alibi.test.ts');
 });
 
 test('the Gemini key is redacted and excluded from child processes', t => {

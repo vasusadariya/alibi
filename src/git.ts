@@ -119,9 +119,9 @@ export function restoreBlob(root: string, file: string, blob: string): void {
   if (fileBlob(root, file) !== blob) throw new Error('Could not reproduce exact fix snapshot');
 }
 
-export function commit(path: string, file: string, title: string): string {
+export function commit(path: string, files: string | string[], title: string): string {
   git(path, 'reset', '--mixed', 'HEAD');
-  git(path, '--literal-pathspecs', 'add', '--', file);
+  git(path, '--literal-pathspecs', 'add', '--', ...[files].flat());
   git(path, 'commit', '--no-gpg-sign', '-m', title);
   return cleanHead(path);
 }

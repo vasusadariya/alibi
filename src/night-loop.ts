@@ -140,8 +140,8 @@ export class NightLoop {
     try {
       await this.ports.execute(item, {
         retry: this.control.retry, boundary: this.control.boundary, launch: this.control.launch,
-        explain: verdict => explainRejection(verdict, this.ports.ask, `${this.run.date}:${item.id}:${verdict.stage}:${item.reworks}`,
-          this.ledger.clean, (event, data) => this.control.record(event, data)),
+        explain: (verdict, file) => explainRejection(verdict, this.ports.ask, `${this.run.date}:${item.id}:${verdict.stage}:${item.reworks}`,
+          this.ledger.clean, (event, data) => this.control.record(event, data), file),
       });
     } catch (error) {
       if (!(error instanceof JobStopped)) throw error;

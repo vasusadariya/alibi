@@ -7,10 +7,11 @@ import type { Check, Issue, Plan } from './model.ts';
 
 const swaps = new Map([
   ['===', '!=='], ['!==', '==='], ['&&', '||'], ['||', '&&'],
-  ['<', '>='], ['>=', '<'], ['>', '<='], ['<=', '>'],
+  ['<', '>='], ['>=', '<'], ['>', '<='], ['<=', '>'], ['+', '-'], ['-', '+'],
 ]);
 export type Mutant = { start: number; end: number; replacement: string; label: string };
-export type Inspection = { name: string; identity?: string; mutants: Mutant[]; source: string; reason?: string };
+export type Inspection = { name: string; identity?: string; mutants: Mutant[]; source: string; reason?: string; proof?: 'type-only' };
+const typeOnlyRules = new Set(['typescript:S6759']);
 
 function functionBody(node: ts.Node): node is ts.FunctionLikeDeclaration & { body: ts.Node } {
   return ts.isFunctionLike(node) && 'body' in node && Boolean(node.body);
@@ -49,7 +50,28 @@ function candidates(node: ts.Node, file: ts.SourceFile): Mutant[] {
     mutants.push({ start, end: span.end, replacement, label: `line ${file.getLineAndCharacterOfPosition(start).line + 1}: ${label}` });
   }
   function visit(child: ts.Node): void {
-    if (child !== node && functionBody(child)) return;
+    if (child !== node && (functionBody(child) || ts.isTypeNode(child))) return;
+    const returned = ts.isReturnStatement(child) ? child.expression : child === node && !ts.isBlock(child) && ts.isExpression(child) ? child : undefined;
+    if (returned) {
+      if (returned.kind !== ts.SyntaxKind.NullKeyword) add(returned, 'null', 'return null');
+      if (!ts.isStringLiteral(returned) || returned.text !== '') add(returned, '""', 'return empty string');
+    }
+    if (ts.isNumericLiteral(child) && (!('name' in child.parent) || child.parent.name !== child)) {
+      const value = Number(child.text);
+      if (Number.isFinite(value) && value + 1 !== value) add(child, String(value + 1), 'increase number by 1');
+    }
+    if (child.kind === ts.SyntaxKind.TrueKeyword || child.kind === ts.SyntaxKind.FalseKeyword) {
+      const value = child.kind === ts.SyntaxKind.TrueKeyword ? 'false' : 'true';
+      add(child, value, `flip boolean to ${value}`);
+    }
+    if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)) {
+      const { expression: receiver, name } = child.expression;
+      const followedByCall = ts.isPropertyAccessExpression(child.parent) && ts.isCallExpression(child.parent.parent)
+        && child.parent.parent.expression === child.parent;
+      if (['replace', 'trim', 'toLowerCase'].includes(name.text) && (ts.isCallExpression(receiver) || followedByCall)) {
+        add(child, `(${receiver.getText(file)})`, `remove .${name.text}()`);
+      }
+    }
     if (ts.isBinaryExpression(child)) {
       const original = child.operatorToken.getText(file);
       const replacement = swaps.get(original);
@@ -76,12 +98,13 @@ export function sourcePath(root: string, file: string): string {
   return path;
 }
 
-export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'column'> & { functionName?: string; functionId?: string }): Inspection {
+export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'column'> & Partial<Pick<Issue, 'rule'>> & { functionName?: string; functionId?: string }): Inspection {
   const skipped = (reason: string): Inspection => ({ name: '—', mutants: [], source: '', reason });
-  if (!issue.line) return skipped('Issue has no source line');
-  if (!/\.ts$/i.test(issue.file)) return skipped('Only .ts source files are supported in v1');
+  const typeOnly = typeOnlyRules.has(issue.rule ?? '');
+  if (!issue.line && !typeOnly) return skipped('Issue has no source line');
+  if (!(typeOnly ? /\.tsx?$/i : /\.ts$/i).test(issue.file)) return skipped('Only .ts source files are supported in v1');
   const excludedDirectory = /(?:^|\/)(?:tests?|__tests__|__generated__|generated|dist|vendor)(?:\/|$)/i;
-  const excludedSuffix = /\.(?:test|spec|gen|generated|d)\.ts$/i;
+  const excludedSuffix = /\.(?:test|spec|gen|generated|d)\.tsx?$/i;
   if (excludedDirectory.test(issue.file) || excludedSuffix.test(issue.file)) {
     return skipped('Test or generated file');
   }
@@ -89,8 +112,9 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'colu
   if (/\b(?:@generated|automatically generated|auto-generated|do not edit)\b/i.test(source.split('\n').slice(0, 8).join('\n'))) {
     return skipped('Generated file');
   }
+  if (typeOnly) return { name: issue.file, identity: 'type-only:file', mutants: [], source, proof: 'type-only' };
   const file = ts.createSourceFile(issue.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  let fn = issue.line <= file.getLineStarts().length ? containingFunction(file, issue.line, issue.column) : undefined;
+  let fn = issue.line && issue.line <= file.getLineStarts().length ? containingFunction(file, issue.line, issue.column) : undefined;
   const index = functionIndex(file);
   if (issue.functionId) fn = index.get(issue.functionId);
   else if (issue.functionName) {
@@ -111,9 +135,10 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'colu
 
 export function makePlan(issue: Issue, inspection: Inspection, findings = [issue]): Plan {
   return planSchema.parse({ itemId: itemId(issue.rule, issue.file, inspection.identity ?? inspection.name), issueKey: issue.key,
-    functionId: inspection.identity, findings,
-    rule: issue.rule, file: issue.file, line: issue.line, functionName: inspection.name,
-    risk: 'medium', preserve: 'Preserve observable behavior of the flagged function on the old code.', message: issue.message });
+    functionId: inspection.identity, findings, proof: inspection.proof,
+    rule: issue.rule, file: issue.file, line: issue.line ?? 1, functionName: inspection.name,
+    risk: 'medium', preserve: inspection.proof ? 'Preserve all emitted JavaScript for the existing file inputs and outputs.'
+      : 'Preserve observable behavior of the flagged function on the old code.', message: issue.message });
 }
 
 type Fn = ts.FunctionLikeDeclaration & { body: ts.Node };
@@ -173,7 +198,7 @@ export function refactoredMutants(plan: Plan, original: string, updated: string)
   }).sort((a, b) => a.start - b.start || a.end - b.end);
 }
 
-export async function mutationCheck(root: string, plan: Plan, run: () => Promise<{ caught: boolean }>, original?: string): Promise<Check> {
+export async function mutationCheck(root: string, plan: Plan, run: () => Promise<{ caught: boolean; unavailable?: boolean; detail?: string }>, original?: string): Promise<Check> {
   const file = sourcePath(root, plan.file);
   const source = readFileSync(file, 'utf8');
   const old = original === undefined ? inspect(root, plan) : undefined;
@@ -187,7 +212,9 @@ export async function mutationCheck(root: string, plan: Plan, run: () => Promise
     for (let index = 0; index < count; index++) {
       const mutant = mutants[Math.round(index * (mutants.length - 1) / (count - 1))];
       writeFileSync(file, source.slice(0, mutant.start) + mutant.replacement + source.slice(mutant.end));
-      if (!(await run()).caught) survivors.push(mutant.label);
+      const result = await run();
+      if (result.unavailable) return { name: 'mutants', ok: false, detail: result.detail ?? 'Tests unavailable for mutant' };
+      if (!result.caught) survivors.push(mutant.label);
     }
   } finally { writeFileSync(file, source); }
   const caught = count - survivors.length;
