@@ -6,6 +6,7 @@ import type { Ops } from '../src/item-operations.ts';
 import { Ledger } from '../src/ledger.ts';
 import type { Item } from '../src/ledger.ts';
 import { Machine } from '../src/machine.ts';
+import type { MachineControls } from '../src/machine.ts';
 import { prReview } from '../src/pr-review.ts';
 import type { Review } from '../src/pr-review.ts';
 import { redact } from '../src/config.ts';
@@ -70,7 +71,8 @@ export function openFakeItem(root: string) {
   return {
     root, ops, pr, item, calls, logs, saved,
     close: () => ledger.close(),
-    run: () => runOne(omega, new Machine(ledger, ops, saved(), night, event => logs.push(event), async ms => calls.backoff.push(ms))),
+    run: (controls?: MachineControls) => runOne(omega,
+      new Machine(ledger, ops, saved(), night, event => logs.push(event), async ms => calls.backoff.push(ms), controls)),
     restart() { ledger.close(); ledger = new Ledger(path, clean); },
     update: (updates: Partial<Item>) => ledger.save(saved(), updates),
   };

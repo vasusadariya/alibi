@@ -3,12 +3,13 @@ import { z } from 'zod';
 
 export const issueSchema = z.object({
   key: z.string().min(1), rule: z.string().min(1), file: z.string().min(1),
-  line: z.number().int().positive().nullable(), message: z.string().min(1),
+  line: z.number().int().positive().nullable(), column: z.number().int().nonnegative().optional(), message: z.string().min(1),
 });
 export const planSchema = z.object({
   itemId: z.string().regex(/^[0-9a-f]{16}$/), issueKey: z.string().min(1), rule: z.string().min(1),
   file: z.string().min(1), line: z.number().int().positive(), functionName: z.string().min(1),
   risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1), message: z.string().min(1).optional(),
+  functionId: z.string().min(1).optional(), findings: z.array(issueSchema).min(1).optional(),
 });
 export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
 export const verdictSchema = z.object({
@@ -32,8 +33,11 @@ export const terminal = (status: Status): status is Outcome => ['merged', 'dropp
 export const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 export const itemId = (...parts: string[]) => hash(JSON.stringify(parts)).slice(0, 16);
 export const witnessPath = (plan: Plan) => `tests/alibi-${plan.itemId}.test.ts`;
-export const nightBranch = (date: string) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid run date');
-  return `branch-night-${date}`;
+export const runIdPattern = /\d{4}-\d{2}-\d{2}(?:-(?:[2-9]|[1-9]\d+))?/;
+export const validRunId = new RegExp(`^${runIdPattern.source}$`);
+const checkedRunId = (date: string) => {
+  if (!validRunId.test(date)) throw new Error('Invalid run ID');
+  return date;
 };
-export const itemBranch = (plan: Plan) => `alibi/${plan.itemId}`;
+export const nightBranch = (date: string) => `branch-night-${checkedRunId(date)}`;
+export const itemBranch = (plan: Plan, date?: string) => ['alibi/', date ? checkedRunId(date) + '-' : '', plan.itemId].join('');

@@ -6,6 +6,8 @@
   "license": "MIT",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
+    "night": "node --experimental-strip-types src/cli.ts night",
+    "watch": "node --experimental-strip-types src/watch.ts",
     "issues": "node --experimental-strip-types src/cli.ts issues",
     "item": "node --experimental-strip-types src/cli.ts item",
     "test": "node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts",

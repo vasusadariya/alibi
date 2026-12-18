@@ -27,9 +27,11 @@ This file is the source of truth. Tirion writes the code from it. If something h
 Validate every handoff against a schema, save it in the ledger and write it to the run log. Reject a plan that names an issue that does not exist.
 
 ```ts
-// itemId is a short hash of rule + file + function name, so it is the same every night.
-type PlanItem = { itemId: string; issueKey: string; rule: string; file: string; line: number;
-                  functionName: string; risk: "low" | "medium" | "high"; preserve: string; message?: string };
+// itemId is a short hash of rule + file + lexical function identity, stable across nights.
+// A job groups all open issues with that identity; lines locate findings, not functions.
+type Finding  = { key: string; rule: string; file: string; line: number; message: string };
+type PlanItem = { itemId: string; findings: Finding[]; rule: string; file: string;
+                  functionId: string; functionName: string; risk: "low" | "medium" | "high"; preserve: string };
 type Check    = { name: string; ok: boolean; detail: string };
 type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean;
                   checks: Check[]; explanation: string };
@@ -37,11 +39,11 @@ type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean
 
 ## 3. One item, start to finish
 
-Each item is one Omega workflow run with `threadId = itemId`. Before the first item, run the full test suite and typecheck on the night branch. If either fails, stop and report a baseline failure, not an item rejection.
+Each job is one Omega workflow run keyed by run date plus item ID. The Planner and rejection-only Verifier use Omega agent steps. The Planner sees eligible jobs, findings, mutant counts and function source; it must return each supplied job exactly once with a risk and preservation note. Accept plain or Markdown-fenced JSON and validate it strictly. Log a rejected answer's reason and redacted first 300 characters. After two bad or failed attempts, use a fixed order and log the fallback. Verifier advice is optional and never replaces the raw redacted evidence or decides the verdict. Before the first item, run the full test suite and typecheck on the night branch. If either fails, stop and report a baseline failure, not an item rejection.
 
 Put Alibi's worktrees in `WORKTREE_DIR`, a folder next to `TARGET_REPO`, outside both repositories. Symlink the target checkout's `node_modules` into each worktree, including the throwaway mutant worktree. Radar ignores this link.
 
-1. **prepare**: create a worktree on branch `alibi/<itemId>` from the current night branch. The night branch is named `branch-night-<date>`; section 6 explains why that name matters.
+1. **prepare**: create a worktree on branch `alibi/<date>-<itemId>` from the current night branch. The night branch is named `branch-night-<date>`; section 6 explains why that name matters.
 2. **pin**: Tirion writes a witness test in `tests/alibi-<itemId>.test.ts` that records current behaviour. Keep it directly in `tests/`, because Radar's test command does not look in subfolders. Skip this if existing tests already pass step 3.
 3. **prove**: the Verifier checks the witness:
    - it passes 3 times in a row on the old code
@@ -54,7 +56,7 @@ Put Alibi's worktrees in `WORKTREE_DIR`, a folder next to `TARGET_REPO`, outside
 
 A code rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's evidence, at most 2 times per item. Include failing test names and errors, compiler diagnostics, or the failed gate conditions and new PR issues (rule, file, line and message), as applicable. Redact secrets and local paths before passing the evidence to Tirion, and keep it under 3,000 characters. Persist the rework count in the ledger so a restart cannot reset it. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
 
-Network, push, GitHub and SonarQube API failures, scan timeouts and inconclusive gate results stop merge authorization but do not reject the code or spend a rework. Retry the same service operation up to three times after the initial failure, with backoff, then stop at the current step for a rerun. Reconcile GitHub state before retrying a merge whose response was lost.
+Network, push, GitHub and SonarQube API failures, scan timeouts and inconclusive gate results stop merge authorization but do not reject the code or spend a rework. In a night, retry the same operation after 1, 5 and 15 minutes, then every 30 minutes until the window ends. Log every wait and its reason. After the 1, 5 and 15 minute retries, probe GitHub or SonarQube independently. If healthy, close the affected job as blocked and continue; if unhealthy, keep retrying. A moved or externally closed PR drops only that job. Outages and blocked jobs do not count toward the dropped-job streak. Reconcile GitHub state before retrying a merge whose response was lost.
 
 ### Mutants
 Use the TypeScript compiler API to find the function containing the issue, then apply one change at a time: swap `===`/`!==`, `&&`/`||`, `<`/`>=`, `>`/`<=`, and negate `if` and ternary conditions. Spread the picks across the selected functions. A test timeout counts as caught. List survivors in the log. For the post-fix recheck, use the original function (matched without absolute line numbers) plus the functions added or changed in the flagged file. If fewer than three mutants remain, log that mutation recheck was skipped and rely on the unchanged witness and passing full suite. The initial proof still requires at least three mutants.
@@ -73,16 +75,16 @@ Reject the change if any of these is true:
 
 ## 5. Calling Tirion
 
-Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. This command was proven in `docs/notes.md`:
+Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. The guarded command uses Tirion’s stdin prompt mode (see `docs/notes.md` for the original experiment):
 
 ```
-tirion --prompt "<the full concrete task>" --mode build --access workspace --prompt-permission-mode fail-on-ask --format result-json --timeout 900
+tirion --prompt - --mode build --access workspace --prompt-permission-mode fail-on-ask --format result-json --timeout 900
 ```
 
-- Put the **full task in `--prompt`**, and pass the same text on standard input. A generic prompt with the task only on standard input finished with exit `0` and changed nothing.
+- The guard receives the full task on stdin and uses `--prompt -` to make those bytes the prompt, not a supplement to a generic prompt. It builds the fixed Tirion options itself. It derives `.alibi` relative to its own module, and registers its process group with an atomic link, without opening the ledger. Only the crew-lock owner reclaims stale links.
 - **Exit `0` is not proof of work.** Always check that the expected files changed and pass the diff guard. No diff counts as a failed attempt.
 - Save `outcome`, `exit_code`, `session_id`, `effective_model`, `tools`, `permissions` and `usage` from the JSON in the ledger.
-- Exit `75` means the provider was unreachable after Tirion's own retries: wait and try again. Other non-zero exits count as a failed attempt.
+- Exit `75` or an explicit outage classification pauses and retries. Do not infer service health from stderr. For other unsuccessful exits, probe with a short read-only Tirion prompt; a healthy probe makes the original result an unsuccessful job attempt. A timeout or permission refusal is always an unsuccessful job attempt, not a night stop. Stop an orphaned Tirion process before reusing its worktree.
 - Tell Tirion not to commit, push, or open PRs. Alibi does that.
 - Start the crew from a normal terminal, never from inside a Tirion session. Tirion's sandbox stops a child Tirion from creating its own files.
 - `inheritEnv: false` hides environment variables. It does **not** stop a child from reading files on this machine, so never store a secret in a file inside a repo.
@@ -100,7 +102,7 @@ tirion --prompt "<the full concrete task>" --mode build --access workspace --pro
 - The scanned checkout must be clean, and its HEAD must equal the PR's head commit on GitHub.
 - Read the gate by **analysis ID**: take the compute task from the scanner's report file, wait for `SUCCESS`, then ask for that analysis. Do not read "the latest result". Require agreement between the scanner and API: only a confirmed `OK` authorizes merge, and only a confirmed `ERROR` for that exact commit rejects the code. A disagreement or uncomputed gate is a service failure.
 - Title the PR with the rule and function name. Include the SonarQube message, file and line, what was preserved, witness result, checks run, rework count, and links to the issue and exact analysis once available. Credit Tirion for writing it and Alibi for checking it. Update the body as results become available.
-- After a merge, rescan the night branch and check that the original issue key is closed. If it is not, say so in the report.
+- After a merge, rescan the night branch once and verify closure of every issue key in the job. Report any unconfirmed keys. Delete the merged job's remote branch only if it still points to the merged head. Use GitHub REST for PR title/body and label edits.
 
 The built-in "Sonar way" gate requires 80% coverage on new code once a change reaches 20 new lines. The witness test is what earns that.
 
@@ -112,7 +114,7 @@ Two SQLite files in `.alibi/`, which is git-ignored:
 
 Item states: `queued → claimed → witnessed → fixed → gated → merged`, or `dropped`, or `skipped`.
 
-Set the run date when a night starts, store it in the ledger, and reuse it on restart. A resume after midnight must use the original night branch.
+Persist the run ID, deadline, queue, and current job in the ledger. After a finished run allocate `<date>-2`, then `<date>-3`, etc. Job keys, branches, reports and logs use this run ID in place of `<date>`. A resume after midnight uses the original branch while that night remains in its window. Key jobs by date plus item ID: terminal jobs may be open again on a later night. Keep the Slice 1 row readable without replaying it. Enable Omega's durable tool journal where supported; the ledger remains authoritative.
 
 Facts about Omega 1.5.0, checked by killing a small test workflow:
 - Calling `runWorkflow` again with the same `threadId` resumes a killed run. Finished steps do not run again.
@@ -124,10 +126,10 @@ Make each side effect safe to repeat:
 
 | Effect | Look first | Then |
 |---|---|---|
-| Worktree and branch | Does `alibi/<itemId>` exist? | Reset it to the last recorded commit, or create it |
+| Worktree and branch | Does `alibi/<date>-<itemId>` exist? | Reset it to the last recorded commit, or create it |
 | Tirion edit | Is there a recorded commit for this stage? | Skip, or reset the worktree and redo it |
 | Push | Does the remote already have this commit? | Skip, or push |
-| PR | `gh pr list --head alibi/<itemId> --state all` | Reuse, or create |
+| PR | `gh pr list --head alibi/<date>-<itemId> --state all` | Reuse, or create |
 | Merge | Is the PR already `MERGED`? | Reconcile the merged PR into the ledger without another merge, or merge the exact gated head |
 | Report | Does tonight's report exist? | Write a temp file and rename it over the old one |
 
@@ -137,8 +139,10 @@ Write the intent to the ledger before each effect and the result after it.
 
 - `npm run night` starts a supervisor, which runs the crew and restarts it after a crash with backoff, up to 10 times.
 - Wrap it in `caffeinate -i` on macOS so the Mac does not sleep. A launchd job can start it on a schedule.
-- The run window is 6.5 hours. When the queue is empty, rescan, queue new issues, retry items dropped for temporary errors, then move to the next target repo. If there is still nothing to do, log `idle` honestly and check again every 15 minutes.
-- Brakes, all in config: 30 items, 120 Tirion runs, 900 seconds per Tirion run, 3 failures in a row with the same cause, and a `.alibi/STOP` file. Any brake ends the run cleanly **and still writes the report**.
+- `npm run night -- --hours N --max-items N` optionally overrides the default 6.5-hour window and 30-job cap for a new night. Resume the saved queue. Plan initially and again only for newly discovered eligible jobs; retain the saved order of existing jobs. Before claiming each job, refresh its current findings, source and mutants. Mark vanished queued jobs `resolved by another fix`.
+- Rescan after each job, then refresh the queue. When there is no work on the configured target, log `idle` and rescan every 15 minutes. Start no new job after the deadline; give the current job at most 30 additional minutes, stopping at a safe step. Do not start further outage retries after the deadline.
+- On a later date, finalize an expired older night first. Reconcile known merges, close remaining unfinished jobs as `carried over`, and write the old report before starting the new night.
+- Brakes, all in config: 30 jobs, 120 Tirion launches, 900 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
 
 ## 9. Logs and Morning Report
 
@@ -153,9 +157,11 @@ Log every step start and end, handoff, retry, gate result, restart, resume and b
 `runs/<date>/report.md` must fit on one screen:
 1. **Needs you**: the one night-branch PR to review, plus anything uncertain
 2. **Merged**: issue, PR link, and its alibi ("caught 7 of 8 breaks")
-3. **Dropped, and why**
+3. **Dropped, blocked, and carried-over jobs**, listed individually; skipped issues grouped by reason with a count
 4. **What went wrong**: crashes, resumes, retries
-5. **Numbers**: items, Tirion runs, tokens, duration, issues before and after
+5. **Numbers**: jobs, Tirion runs, tokens, issues before and after, start and end times, total duration, and non-overlapping working, idle and outage-wait time.
+
+Slice 2 writes this report atomically from the ledger without a model. Create or update one draft night-to-`main` PR listing the merged fixes; never merge it. If no diff or an outage prevents opening the draft, still write the report and record why. Redact `GEMINI_API_KEY` and never pass it to Tirion.
 
 Code fills in every number and link from the ledger. The model writes only the opening summary and wording. Use a light case-file tone, such as "Case closed: 9. Alibi didn't hold: 3." Also send the report to a Discord webhook if `DISCORD_WEBHOOK_URL` is set.
 
@@ -169,9 +175,12 @@ Code fills in every number and link from the ledger. The model writes only the o
 | `TARGET_REPO` | Path to the target checkout |
 | `WORKTREE_DIR` | Folder next to `TARGET_REPO` for Alibi's worktrees (default: `alibi-worktrees`) |
 | `SONAR_TOKEN`, `SONAR_ORG`, `SONAR_PROJECT_KEY` | SonarQube Cloud |
+| `TIRION_BINARY` | Trusted absolute path to the installed Tirion executable; Alibi does not look it up on `PATH` |
 | `ALIBI_MODEL` | Omega model as `vendor:model`, plus that vendor's key variable |
 | `TEST_DATABASE_URL` | Local throwaway Postgres only |
 | `DISCORD_WEBHOOK_URL` | Optional |
+
+`npm run watch` follows the current run log in readable form without writing state or controlling the worker. It is safe to close.
 
 Commands: `npm run issues`, `npm run item -- <issueKey>`, `npm run night`, `npm run status`, `npm run report`, `npm run drill`.
 

@@ -1,6 +1,4 @@
-import type { Check, Plan } from './model.ts';
-import { witnessPath } from './model.ts';
-import { hash } from './model.ts';
+import { hash, witnessPath, type Check, type Plan } from './model.ts';
 import { readFileSync } from 'node:fs';
 import { mutationCheck, sourcePath } from './mutate.ts';
 import { guard, inspectDiff } from './guard.ts';
@@ -26,9 +24,12 @@ export function unchanged(root: string, item: Item, plan: Plan): Check {
 export class Verification {
   readonly trees: Trees;
   readonly runner: Checks;
-  constructor(trees: Trees, runner: Checks) { this.trees = trees; this.runner = runner; }
+  readonly name: (plan: Plan) => string;
+  constructor(trees: Trees, runner: Checks, name = (plan: Plan) => plan.itemId) {
+    this.trees = trees; this.runner = runner; this.name = name;
+  }
   private async mutants(sha: string, plan: Plan, witness?: string, blob?: string): Promise<Check> {
-    const name = `${plan.itemId}-mutants`;
+    const name = `${this.name(plan)}-mutants`;
     const root = this.trees.open(name, sha);
     try {
       const original = blob ? readFileSync(sourcePath(root, plan.file), 'utf8') : undefined;

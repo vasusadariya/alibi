@@ -2,7 +2,7 @@ import type { Check, Plan, PR } from './model.ts';
 import { itemBranch, witnessPath } from './model.ts';
 import type { Item } from './ledger.ts';
 import type { Clean } from './log.ts';
-import { cleanHead, commit, fileBlob, git, push, restoreBlob, Trees } from './git.ts';
+import { cleanHead, commit, deleteJobBranch, fileBlob, git, push, restoreBlob, Trees } from './git.ts';
 import { GitHub } from './github.ts';
 import { guard, inspectDiff } from './guard.ts';
 import type { Gate, Sonar } from './sonar.ts';
@@ -13,6 +13,9 @@ import { Verification, witnessHash } from './verification.ts';
 import { prReview } from './pr-review.ts';
 
 export interface Ops {
+  githubHealth?(): boolean;
+  sonarHealth?(): Promise<boolean>;
+  tirionHealth?(plan: Plan): Promise<boolean>;
   prepare(item: Item, plan: Plan): void;
   existing(item: Item, plan: Plan): Promise<Check[]>;
   edit(stage: 'pin' | 'fix', item: Item, plan: Plan): Promise<Edit>;
@@ -32,29 +35,39 @@ export interface Ops {
   reject(pr: PR): void;
   ready(number: number): void;
   merge(number: number, sha: string): void;
-  refresh(item: Item): Promise<boolean>;
+  refresh(item: Item): Promise<boolean | Record<string, boolean>>;
+  deleteBranch?(plan: Plan, sha: string): boolean;
   close(plan: Plan): void;
 }
 
 export function operations(deps: {
   trees: Trees; github: GitHub; checks: Checks; sonar: Sonar; night: string; project: string;
-  lcov: (id: string) => string; refresh: (key: string) => Promise<boolean>; clean: Clean;
+  lcov: (id: string) => string; refresh: (item: Item) => Promise<boolean | Record<string, boolean>>; clean: Clean;
+  date: string; tirionTimeout?: () => number;
 }): Ops {
   const { trees, github, checks, sonar, night } = deps;
-  const verifier = new Verification(trees, checks);
-  const path = (plan: Plan) => trees.path(plan.itemId);
+  const name = (plan: Plan) => `${deps.date}-${plan.itemId}`;
+  const branch = (plan: Plan) => itemBranch(plan, deps.date);
+  const verifier = new Verification(trees, checks, name);
+  const path = (plan: Plan) => trees.path(name(plan));
   const expected = (stage: 'pin' | 'fix', item: Item) => stage === 'pin' ? item.base! : item.fixBase ?? item.witnessSha!;
   const withFix = (item: Item, plan: Plan, blob: string | undefined) => {
-    const root = trees.open(plan.itemId, expected('fix', item), itemBranch(plan));
+    const root = trees.open(name(plan), expected('fix', item), branch(plan));
     if (blob) restoreBlob(root, plan.file, blob);
     return root;
   };
   return {
-    prepare: (item, plan) => { trees.open(plan.itemId, item.base!, itemBranch(plan)); },
-    existing: (item, plan) => verifier.prove(trees.open(plan.itemId, item.base!, itemBranch(plan)), item.base!, plan),
+    githubHealth: () => github.health(),
+    sonarHealth: () => sonar.health(),
+    async tirionHealth(plan) {
+      const probe = await tirion(path(plan), 'Reply only ALIBI_OK. Do not use tools, read files, or make changes.', 30, true);
+      return probe.code === 0 && probe.receipt?.outcome.status === 'completed';
+    },
+    prepare: (item, plan) => { trees.open(name(plan), item.base!, branch(plan)); },
+    existing: (item, plan) => verifier.prove(trees.open(name(plan), item.base!, branch(plan)), item.base!, plan),
     edit: (stage, item, plan) => {
-      const root = stage === 'fix' ? withFix(item, plan, item.fixBaseBlob) : trees.open(plan.itemId, item.base!, itemBranch(plan));
-      return tirion(root, deps.clean(prompt(stage, plan, item.reason)));
+      const root = stage === 'fix' ? withFix(item, plan, item.fixBaseBlob) : trees.open(name(plan), item.base!, branch(plan));
+      return tirion(root, deps.clean(prompt(stage, plan, item.reason, item.advice)), deps.tirionTimeout?.());
     },
     validate(stage, item, plan) {
       const root = path(plan);
@@ -79,13 +92,13 @@ export function operations(deps: {
       if (git(root, 'rev-parse', `${sha}:${plan.file}`) !== item.fixBlob) throw new Error('Committed file differs from the verified fix');
       return sha;
     },
-    prove: (item, plan) => verifier.prove(trees.open(plan.itemId, item.witnessSha!, itemBranch(plan)), item.witnessSha!, plan, witnessPath(plan)),
+    prove: (item, plan) => verifier.prove(trees.open(name(plan), item.witnessSha!, branch(plan)), item.witnessSha!, plan, witnessPath(plan)),
     recheck: (item, plan) => verifier.recheck(withFix(item, plan, item.fixBlob), item, plan, deps.lcov(plan.itemId)),
     push(item, plan) {
-      const root = trees.open(plan.itemId, item.fixSha!, itemBranch(plan));
-      push(root, cleanHead(root), itemBranch(plan));
+      const root = trees.open(name(plan), item.fixSha!, branch(plan));
+      push(root, cleanHead(root), branch(plan));
     },
-    open: (item, plan) => github.open(itemBranch(plan), night, prReview(deps.project, night, item, plan, deps.clean)),
+    open: (item, plan) => github.open(branch(plan), night, prReview(deps.project, night, item, plan, deps.clean)),
     review: (item, plan, pr) => github.update(pr.number, prReview(deps.project, night, item, plan, deps.clean)),
     clearRejection: number => github.clearRejection(number),
     draft: pr => github.draft(pr),
@@ -94,7 +107,8 @@ export function operations(deps: {
     reject: pr => github.reject(pr),
     ready: number => github.ready(number),
     merge: (number, sha) => github.merge(number, sha),
-    refresh: item => deps.refresh(item.issueKey),
-    close: plan => { trees.close(`${plan.itemId}-mutants`); trees.close(plan.itemId); },
+    refresh: deps.refresh,
+    deleteBranch: (plan, sha) => deleteJobBranch(trees.target, branch(plan), sha),
+    close: plan => { trees.close(`${name(plan)}-mutants`); trees.close(name(plan)); },
   };
 }
