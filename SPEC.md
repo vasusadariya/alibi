@@ -11,7 +11,7 @@ This file is the source of truth. Tirion writes the code from it. If something h
 3. Pass or fail is decided by code, never by a model. Models plan, explain and write the report.
 4. The crew never pushes to or merges into `main`. It merges into a night branch. A person merges that in the morning.
 5. Run logs are append-only and are never edited.
-6. Tests run only against a local database. Refuse to start if the database host is not `localhost` or `127.0.0.1`, because the target's tests truncate tables. Set both `DATABASE_URL` and `DIRECT_URL` to the local database for every test and migration command. Also refuse to start if the target checkout contains `.env.local` or `.env.test`, because Radar's tests load those files by themselves.
+6. Tests run only against a local database. Refuse to start if the database host is not `localhost` or `127.0.0.1`, because the target's tests truncate tables. Read `TEST_DATABASE_URL`, check its host, then pass it to child processes as both `DATABASE_URL` and `DIRECT_URL`. Ignore any inherited value of those two. Also refuse to start if the target checkout contains `.env.local` or `.env.test`, because Radar's tests load those files by themselves.
 7. Secrets come from environment variables. They never reach Tirion, the logs or git.
 
 ## 2. The crew
@@ -26,6 +26,7 @@ This file is the source of truth. Tirion writes the code from it. If something h
 Validate every handoff against a schema, save it in the ledger and write it to the run log. Reject a plan that names an issue that does not exist.
 
 ```ts
+// itemId is a short hash of rule + file + function name, so it is the same every night.
 type PlanItem = { itemId: string; issueKey: string; rule: string; file: string; line: number;
                   functionName: string; risk: "low" | "medium" | "high"; preserve: string };
 type Check    = { name: string; ok: boolean; detail: string };
@@ -37,7 +38,7 @@ type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean
 
 Each item is one Omega workflow run with `threadId = itemId`.
 
-1. **prepare**: create a worktree on branch `alibi/<itemId>` from the current night branch.
+1. **prepare**: create a worktree on branch `alibi/<itemId>` from the current night branch. The night branch is named `branch-night-<date>`; section 6 explains why that name matters.
 2. **pin**: Tirion writes a witness test in `tests/alibi-<itemId>.test.ts` that records current behaviour. Keep it directly in `tests/`, because Radar's test command does not look in subfolders. Skip this if existing tests already pass step 3.
 3. **prove**: the Verifier checks the witness:
    - it passes 3 times in a row on the old code
@@ -67,26 +68,33 @@ Reject the change if any of these is true:
 
 ## 5. Calling Tirion
 
-Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. The task goes to standard input, which Tirion adds to its prompt.
+Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. This command was proven in `docs/notes.md`:
 
 ```
-tirion --prompt "Do the task in the piped text." --format result-json --timeout 900 --prompt-permission-mode fail-on-ask
+tirion --prompt "<the full concrete task>" --mode build --access workspace --prompt-permission-mode fail-on-ask --format result-json --timeout 900
 ```
 
-- Confirm the flags with `tirion --help` before using them.
-- Save `outcome`, `session_id` and `usage` from the JSON in the ledger.
-- Exit `75` means the provider connection dropped: retry with backoff. Other non-zero exits count as a failed attempt.
+- Put the **full task in `--prompt`**, and pass the same text on standard input. A generic prompt with the task only on standard input finished with exit `0` and changed nothing.
+- **Exit `0` is not proof of work.** Always check that the expected files changed and pass the diff guard. No diff counts as a failed attempt.
+- Save `outcome`, `exit_code`, `session_id`, `effective_model`, `tools`, `permissions` and `usage` from the JSON in the ledger.
+- Exit `75` means the provider was unreachable after Tirion's own retries: wait and try again. Other non-zero exits count as a failed attempt.
 - Tell Tirion not to commit, push, or open PRs. Alibi does that.
+- Start the crew from a normal terminal, never from inside a Tirion session. Tirion's sandbox stops a child Tirion from creating its own files.
+- `inheritEnv: false` hides environment variables. It does **not** stop a child from reading files on this machine, so never store a secret in a file inside a repo.
 - Vortex is **not** available on this SonarQube organisation, so do not depend on it. The gate in section 6 replaces it.
 
 ## 6. SonarQube gate
 
-- The target project uses scanner-based analysis. Automatic Analysis must be **off**, or scans fail.
-- Scan the night branch when it is created and after every merge, so each PR is compared with fresh results.
-- Scan each PR with `npx @sonar/scan`, passing `sonar.pullrequest.key`, `sonar.pullrequest.branch` and `sonar.pullrequest.base`, test coverage through `sonar.javascript.lcov.reportPaths`, and `sonar.qualitygate.wait=true`.
-- The scanned checkout must be a real git checkout whose HEAD equals the pushed PR commit.
-- Then read the gate and issues from the Web API for the report. If the scanner and the API disagree, treat it as a fail.
-- After a merge, rescan the night branch and confirm the original issue is closed. If it is not, say so in the report.
+- The target project uses scanner-based analysis. Automatic Analysis is **off** for it.
+- **Name the night branch `branch-night-<date>`.** SonarQube treats names matching `(branch|release)-.*` as long-lived, which means it tracks every issue on the branch. Any other name is short-lived and reports only new issues, so we could never confirm that an old issue was closed. The type is fixed at the first scan. After that scan, check through the API that the type is `LONG`, and stop if it is not.
+- Scan the night branch when it is created and after every merge, so each PR is compared with fresh results. Its own gate may say "not computed" after the first scan. That is fine, because the PR gates decide merges.
+- Take tonight's issues from the **night branch** scan, not from `main`, so that issue keys match later.
+- Install `@sonar/scan` 5.1.0 as a dev dependency. Its executable is `sonar-scanner-npm`.
+- Scan each PR with `sonar.pullrequest.key`, `sonar.pullrequest.branch`, `sonar.pullrequest.base` and `sonar.qualitygate.wait=true`.
+- Create coverage in the item's own worktree with Node's test runner (`--experimental-test-coverage` and the `lcov` reporter) and pass it through `sonar.javascript.lcov.reportPaths`.
+- The scanned checkout must be clean, and its HEAD must equal the PR's head commit on GitHub.
+- Read the gate by **analysis ID**: take the compute task from the scanner's report file, wait for `SUCCESS`, then ask for that analysis. Do not read "the latest result". If the scanner and the API disagree, treat it as a fail.
+- After a merge, rescan the night branch and check that the original issue key is closed. If it is not, say so in the report.
 
 The built-in "Sonar way" gate requires 80% coverage on new code once a change reaches 20 new lines. The witness test is what earns that.
 
@@ -146,7 +154,7 @@ Code fills in every number and link from the ledger. The model writes only the o
 ## 10. Project setup
 
 - TypeScript on Node 22.18 or later, tests with `node:test`, MIT licence
-- `@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`. **Never install the `@omega` scope.** Omega's examples import `@omega/core`; use `@future-agi/omega-core` instead.
+- `@future-agi/omega-core` pinned to 1.5.0. Add `@future-agi/omega-sdk` or `@future-agi/omega-memory` only if the code uses them. **Never install the `@omega` scope.** Omega's examples import `@omega/core`; use `@future-agi/omega-core` instead.
 
 | Variable | Use |
 |---|---|
@@ -156,7 +164,7 @@ Code fills in every number and link from the ledger. The model writes only the o
 | `TEST_DATABASE_URL` | Local throwaway Postgres only |
 | `DISCORD_WEBHOOK_URL` | Optional |
 
-Commands: `npm run item -- <issueKey>`, `npm run night`, `npm run status`, `npm run report`, `npm run drill`.
+Commands: `npm run issues`, `npm run item -- <issueKey>`, `npm run night`, `npm run status`, `npm run report`, `npm run drill`.
 
 Suggested files: `src/cli.ts`, `config.ts`, `ledger.ts`, `log.ts`, `git.ts`, `sonar.ts`, `tirion.ts`, `mutate.ts`, `guard.ts`, `workflow.ts`, `supervisor.ts`, and `crew/planner.ts`, `crew/verifier.ts`, `crew/reporter.ts`.
 

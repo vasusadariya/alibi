@@ -2,26 +2,40 @@
 
 Run these in order from `~/nightshift/alibi`, one per session. Read the diff, run the tests, then commit yourself before starting the next one. Screen-record a little of each session for the demo video.
 
-## 0. Prove the risky parts (no product code yet)
+## 0. Prove the risky parts
 
-```text
-Read SPEC.md fully. Do not build the product yet. Run small experiments and record what you find in docs/notes.md, with the exact commands and output. Remove any tokens.
-
-1. Run `tirion --help` and confirm every flag used in SPEC.md section 5. From a temporary git repo, run Tirion through Omega's SubagentSupervisor with inheritEnv false, and have it create one small file. Confirm it can still sign in to its model, and that SONAR_TOKEN is not visible to it.
-2. In a throwaway branch of TARGET_REPO, create a night branch, scan it with @sonar/scan, open a draft PR into it with one harmless comment change, then scan that PR. Record whether the quality gate returns OK, ERROR or "not computed". If a PR into a night branch cannot be gated, try the same with main as the base, without merging, and tell me which works.
-3. Run the target's full test suite with TEST_DATABASE_URL on localhost and RUN_DB_TESTS=1. Export lcov coverage and confirm SonarQube shows it.
-
-Put experiment scripts in experiments/. Do not commit, push to main, or merge anything. Finish with a table: what worked, what failed, and what SPEC.md should change.
-```
+Done on 18 Dec. Results are in `docs/notes.md`.
 
 ## 1. One item, end to end
 
 ```text
-Read SPEC.md and docs/notes.md. Plan first and show me the plan before editing.
+Read SPEC.md and docs/notes.md fully. SPEC.md has changed since your experiments, so follow the new version. Plan first, show me the plan, and wait for my approval before editing.
 
-Build the project setup, config, ledger, run log, git helpers, Tirion runner, mutation check, diff guard, SonarQube client, and the one-item workflow from section 3. Take one issue key from the command line: `npm run item -- <issueKey>`. Use a fixed PlanItem for now instead of the Planner.
+Build slice 1: one SonarQube issue, from start to merged PR.
 
-Write node:test tests for the ledger, mutation check, diff guard and gate decision, including: a timed-out gate is a fail, a changed witness is rejected, and a non-local database stops the program. Use fakes for Tirion, GitHub and SonarQube in tests. Do not commit.
+Include
+- Project setup, config, ledger, run log, git and GitHub helpers, Tirion runner, mutation check, diff guard, and SonarQube client.
+- The one-item Omega workflow from SPEC.md section 3, saved with SqliteWorkflowRunStore and createWorkflowCheckpointer.
+- `npm run issues`: create or reuse tonight's night branch, scan it, and list its open issues with key, rule, file, line, function, number of possible mutants, and whether v1 can handle each one.
+- `npm run item -- <issueKey>`: take that one issue through every step, printing each step as it happens. If it is stopped and run again, it continues from the ledger.
+- For now, build the PlanItem from the issue itself and write rejection messages from the failed checks. The Planner and the model-written explanations come in slice 2.
+
+Tests, using node:test with fakes for Tirion, GitHub and SonarQube
+- A gate error, timeout or "not computed" never merges.
+- A changed witness file is rejected.
+- Tirion exiting 0 with no diff counts as a failed attempt.
+- A database that is not on localhost stops the program.
+- An item already merged, dropped or skipped is never run again.
+- Each diff guard rule rejects a bad diff.
+- The mutation check catches a weak test and passes a strong one.
+
+Rules
+- Keep files small and functions simple. This repo must pass its own SonarQube quality gate.
+- Never print, log or save SONAR_TOKEN.
+- Do not run `npm run issues` or `npm run item` for real. I will run them from a normal terminal. You may run the unit tests, the typecheck and the build.
+- Do not commit, push, merge, or change TARGET_REPO.
+
+When finished, run the tests and typecheck, then tell me exactly what to run, what I should see, and anything in SPEC.md you could not follow.
 ```
 
 ## 2. The crew and the loop
