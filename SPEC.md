@@ -75,13 +75,13 @@ Reject the change if any of these is true:
 
 ## 5. Calling Tirion
 
-Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. This command was proven in `docs/notes.md`:
+Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. The guarded command uses Tirion’s stdin prompt mode (see `docs/notes.md` for the original experiment):
 
 ```
-tirion --prompt "<the full concrete task>" --mode build --access workspace --prompt-permission-mode fail-on-ask --format result-json --timeout 900
+tirion --prompt - --mode build --access workspace --prompt-permission-mode fail-on-ask --format result-json --timeout 900
 ```
 
-- Put the **full task in `--prompt`**, and pass the same text on standard input. A generic prompt with the task only on standard input finished with exit `0` and changed nothing.
+- The guard receives the full task on stdin and uses `--prompt -` to make those bytes the prompt, not a supplement to a generic prompt. It builds the fixed Tirion options itself. It derives `.alibi` relative to its own module, and registers its process group with an atomic link, without opening the ledger. Only the crew-lock owner reclaims stale links.
 - **Exit `0` is not proof of work.** Always check that the expected files changed and pass the diff guard. No diff counts as a failed attempt.
 - Save `outcome`, `exit_code`, `session_id`, `effective_model`, `tools`, `permissions` and `usage` from the JSON in the ledger.
 - Exit `75` or an explicit outage classification pauses and retries. Do not infer service health from stderr. For other unsuccessful exits, probe with a short read-only Tirion prompt; a healthy probe makes the original result an unsuccessful job attempt. A timeout or permission refusal is always an unsuccessful job attempt, not a night stop. Stop an orphaned Tirion process before reusing its worktree.
@@ -175,6 +175,7 @@ Code fills in every number and link from the ledger. The model writes only the o
 | `TARGET_REPO` | Path to the target checkout |
 | `WORKTREE_DIR` | Folder next to `TARGET_REPO` for Alibi's worktrees (default: `alibi-worktrees`) |
 | `SONAR_TOKEN`, `SONAR_ORG`, `SONAR_PROJECT_KEY` | SonarQube Cloud |
+| `TIRION_BINARY` | Trusted absolute path to the installed Tirion executable; Alibi does not look it up on `PATH` |
 | `ALIBI_MODEL` | Omega model as `vendor:model`, plus that vendor's key variable |
 | `TEST_DATABASE_URL` | Local throwaway Postgres only |
 | `DISCORD_WEBHOOK_URL` | Optional |

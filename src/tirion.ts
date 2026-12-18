@@ -2,9 +2,8 @@ import { LocalSandbox } from '@future-agi/omega-core';
 import { createShellSubagentProfile, SubagentSupervisor } from '@future-agi/omega-core/subagents';
 import { z } from 'zod';
 import { nightLimits } from './config.ts';
-import type { Plan } from './model.ts';
-import { witnessPath } from './model.ts';
-import { guardedTirion } from './tirion-guard.ts';
+import { witnessPath, type Plan } from './model.ts';
+import { guardedTirion, reclaimTirionLock, tirionExecutable, tirionStateFolder } from './tirion-guard.ts';
 
 const receiptSchema = z.object({
   outcome: z.object({ status: z.string() }), exit_code: z.number().int(), session_id: z.string().nullable(),
@@ -51,14 +50,15 @@ export function prompt(stage: 'pin' | 'fix', plan: Plan, reason?: string, advice
 }
 
 export async function tirion(root: string, task: string, seconds = nightLimits.editSeconds, readOnly = false): Promise<Edit> {
+  const binary = tirionExecutable(process.env.TIRION_BINARY);
+  reclaimTirionLock(tirionStateFolder);
+  const sandbox = new LocalSandbox({ mode: 'local', root, inheritEnv: false, timeoutMs: seconds * 1000 + 1000,
+    env: { TIRION_BINARY: binary } });
   const supervisor = new SubagentSupervisor();
-  const sandbox = new LocalSandbox({ mode: 'local', root, inheritEnv: false, timeoutMs: seconds * 1000 + 1000 });
   try {
-    const launch = guardedTirion(['--prompt', task, '--mode', readOnly ? 'ask' : 'build',
-      '--access', readOnly ? 'manual' : 'workspace', '--prompt-permission-mode', 'fail-on-ask',
-      '--format', 'result-json', '--timeout', String(seconds), '--ephemeral']);
-    const profile = createShellSubagentProfile({ ...launch, cwd: root, timeoutMs: seconds * 1000 });
-    const start = await supervisor.start({ profile, sandbox, task, stdin: task });
+    const profile = createShellSubagentProfile({ ...guardedTirion(), cwd: root, timeoutMs: seconds * 1000 });
+    const stdin = JSON.stringify({ owner: process.pid, task, seconds, readOnly });
+    const start = await supervisor.start({ profile, sandbox, task, stdin });
     const end = await supervisor.wait(start.id);
     const code = end.result?.exitCode ?? null;
     return parseEdit(code, end.result?.stdout ?? '', '', end.status, end.result?.timedOut);

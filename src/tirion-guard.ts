@@ -1,16 +1,23 @@
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readlinkSync, symlinkSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { accessSync, constants, lstatSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const defaultFolder = fileURLToPath(new URL('../.alibi', import.meta.url));
+export const tirionStateFolder = fileURLToPath(new URL('../.alibi', import.meta.url));
 
-export function guardedTirion(args: string[], folder = defaultFolder): { command: string; args: string[] } {
+export function tirionExecutable(path: string | undefined): string {
+  if (!path || !isAbsolute(path)) throw new Error('Set TIRION_BINARY to a trusted absolute executable path');
+  const binary = realpathSync(path);
+  if (!statSync(binary).isFile()) throw new Error('TIRION_BINARY must name an executable file');
+  accessSync(binary, constants.X_OK);
+  return binary;
+}
+
+export function guardedTirion(): { command: string; args: string[] } {
   const isTs = import.meta.url.endsWith('.ts');
   const child = fileURLToPath(new URL(isTs ? './tirion-child.ts' : './tirion-child.js', import.meta.url));
-  const flags = ['--disable-warning=ExperimentalWarning', ...(isTs ? ['--experimental-strip-types'] : [])];
-  return { command: process.execPath, args: [...flags, child, folder, String(process.pid), ...args] };
+  const flags = isTs ? ['--experimental-strip-types'] : [];
+  return { command: process.execPath, args: ['--disable-warning=ExperimentalWarning', ...flags, child] };
 }
 
 function group(path: string): number | undefined {
@@ -53,18 +60,20 @@ export function checkTirionLock(folder: string): void {
   check(join(folder, 'tirion.lock'));
 }
 
+// Called by the crew-lock owner before launching the wrapper.
+export function reclaimTirionLock(folder: string): void {
+  const path = join(folder, 'tirion.lock');
+  if (check(path) !== undefined) unlinkSync(path);
+}
+
 // Omega starts the wrapper as a detached POSIX group leader. The real child must stay
 // in that group, and the lock must exist before it is allowed to start.
 export function registerTirionGroup(folder: string): () => void {
   if (process.platform === 'win32') throw new Error('Tirion guard requires POSIX process groups');
   process.kill(-process.pid, 0);
   const path = join(folder, 'tirion.lock');
-  const db = new DatabaseSync(join(folder, 'ledger.sqlite'));
-  try {
-    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
-    if (check(path) !== undefined) unlinkSync(path);
-    symlinkSync(String(process.pid), path);
-    db.exec('COMMIT');
-  } finally { db.close(); }
+  // Only the crew-lock owner reclaims stale links. Atomic creation never
+  // displaces another group, even if the old worker died during startup.
+  symlinkSync(String(process.pid), path);
   return () => { if (group(path) === process.pid) unlinkSync(path); };
 }

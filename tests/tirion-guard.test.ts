@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { checkTirionLock } from '../src/tirion-guard.ts';
+import { checkTirionLock, guardedTirion, tirionExecutable } from '../src/tirion-guard.ts';
 
 const worker = fileURLToPath(new URL('./tirion-guard-fixture.ts', import.meta.url));
 
@@ -17,11 +17,13 @@ function fixture(t: TestContext) {
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const root = join(folder, 'worktree');
   mkdirSync(root);
-  // Only this executable is named tirion on the fake worker's PATH.
-  writeFileSync(join(folder, 'tirion'), `#!/usr/bin/env node
+  const decoy = join(folder, 'tirion');
+  writeFileSync(decoy, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+  writeFileSync(join(folder, 'fake-tirion'), `#!/usr/bin/env node
 const fs = require('node:fs');
-if (process.argv[2] === 'receipt') {
-  console.log(fs.readFileSync(0, 'utf8'));
+const task = fs.readFileSync(0, 'utf8');
+if (task.startsWith('fake prompt')) {
+  console.log(JSON.stringify({ task, args: process.argv.slice(2) }));
   console.error('fake stderr');
   process.exitCode = 7;
 } else {
@@ -33,7 +35,7 @@ if (process.argv[2] === 'receipt') {
 }
 `, { mode: 0o700 });
   function launch(mode: 'receipt' | 'edit') {
-    const child = spawn(process.execPath, ['--experimental-strip-types', worker, folder, root, mode], {
+    const child = spawn(process.execPath, ['--experimental-strip-types', worker, mode], {
       cwd: root, detached: true, env: { ...process.env, PATH: `${folder}:${dirname(process.execPath)}:/usr/bin:/bin` },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -60,10 +62,23 @@ test('guard preserves the Tirion subprocess stdout, stdin, stderr and exit statu
   assert.equal(run.code, 0, run.stderr);
   const result = JSON.parse(run.stdout);
   assert.equal(result.exitCode, 7);
-  assert.equal(result.stdout.trim(), 'fake prompt');
+  assert.deepEqual(JSON.parse(result.stdout), { task: 'fake prompt\n--mode build', args: [
+    '--prompt', '-', '--mode', 'ask', '--access', 'manual', '--prompt-permission-mode', 'fail-on-ask',
+    '--format', 'result-json', '--timeout', '10', '--ephemeral',
+  ] });
+  assert.equal(existsSync(join(f.folder, 'ledger.sqlite')), false);
   assert.equal(result.stderr.trim(), 'fake stderr');
   assert.doesNotThrow(() => checkTirionLock(f.folder));
   assert.equal(existsSync(join(f.folder, 'tirion.lock')), false);
+});
+
+test('guard launch contains only the fixed wrapper and rejects relative executable configuration', () => {
+  const { command, args } = guardedTirion();
+  assert.equal(command, process.execPath);
+  assert.deepEqual(args.slice(0, -1), ['--disable-warning=ExperimentalWarning', '--experimental-strip-types']);
+  assert.match(args.at(-1)!, /\/src\/tirion-child\.ts$/);
+  assert.throws(() => tirionExecutable('tirion'), /trusted absolute/);
+  assert.equal(tirionExecutable(process.execPath), realpathSync(process.execPath));
 });
 
 test('after worker SIGKILL the new worker is blocked until the real Tirion subprocess stops', { skip: process.platform === 'win32' }, async t => {

@@ -92,7 +92,12 @@ export class RunWatch {
     if (!path) return [];
     let fd: number;
     try { fd = openSync(path, 'r'); }
-    catch (error) { if (missing(error)) return []; throw error; }
+    catch (error) {
+      if (missing(error)) {
+        return [];
+      }
+      throw error;
+    }
     try {
       const { size, dev, ino } = fstatSync(fd);
       const identity = `${dev}:${ino}`;

@@ -121,6 +121,11 @@ export class NightControl {
     this.record('outage wait', { detail, minutes, until });
     return this.state.outage;
   }
+  private recoverOutage(name: string): void {
+    if (this.state.outage?.name !== name) return;
+    this.state.outage = undefined;
+    this.record('outage recovered', { detail: name });
+  }
   retry = async <T>(name: string, action: () => T | Promise<T>, health?: Health): Promise<T> => {
     let saved = this.state.outage;
     // Resume the not-yet-serviced wait before replaying a step that contains several effects.
@@ -129,11 +134,7 @@ export class NightControl {
       this.boundary();
       try {
         const result = await action();
-        if (this.state.outage?.name === name) {
-          this.state.outage = undefined;
-          this.save();
-          this.record('outage recovered', { detail: name });
-        }
+        this.recoverOutage(name);
         return result;
       } catch (error) {
         if (error instanceof Halt || error instanceof NightStop || error instanceof JobStopped) throw error;
