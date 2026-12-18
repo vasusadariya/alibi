@@ -18,6 +18,7 @@ import { localDate } from './night.ts';
 import { nightOptions, realClock } from './night-control.ts';
 import type { NightOptions } from './night-control.ts';
 import { finishNight } from './report.ts';
+import { preflight } from './preflight.ts';
 import { runtime } from './runtime.ts';
 import { launchWorker, supervise } from './supervisor.ts';
 import { checkTirionLock } from './tirion-guard.ts';
@@ -56,6 +57,7 @@ async function main(argv: string[], clean: Clean): Promise<void> {
   }
   const home = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
   const config = readConfig(home);
+  if (options) await preflight(config);
   const folder = join(home, '.alibi');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const ledgerPath = join(folder, 'ledger.sqlite');
@@ -108,8 +110,8 @@ async function execute(name: string, argument: string | undefined, config: Confi
 async function manualItem(ports: ReturnType<typeof runtime>, item: Item, ledger: Ledger, folder: string, emit: Emit, date: string) {
   if (item.step !== 'prepare') emit('resume', { item: item.id, step: item.step, reworks: item.reworks });
   const ask = omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL);
-  await ports.execute(item, { explain: verdict => explainRejection(verdict, ask, `${date}:${item.id}:${verdict.stage}:${item.reworks}`,
-    ledger.clean, (event, data) => { ledger.event(item.id, event, data); emit(event, { item: item.id, ...data }); }) });
+  await ports.execute(item, { explain: (verdict, file) => explainRejection(verdict, ask, `${date}:${item.id}:${verdict.stage}:${item.reworks}`,
+    ledger.clean, (event, data) => { ledger.event(item.id, event, data); emit(event, { item: item.id, ...data }); }, file) });
 }
 
 async function overnight(config: Config, ledger: Ledger, folder: string, options: NightOptions): Promise<void> {

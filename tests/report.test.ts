@@ -19,11 +19,12 @@ test('reports count skipped issues by reason and name only completed jobs indivi
     row(run.date, 'skipped3'),
     row(run.date, 'landed', { status: 'merged', pr: 4, prUrl: 'https://example.test/pull/4', issueClosed: true,
       witnessChecks: [{ name: 'mutants', ok: true, detail: '7 of 8 caught' }] }),
-    row(run.date, 'rejected', { status: 'dropped', reason: 'Witness failed' }),
+    row(run.date, 'rejected', { status: 'dropped', reason: `Witness failed\n${'long diagnostic '.repeat(30)}` }),
     row(run.date, 'prevented', { status: 'dropped', disposition: 'blocked', reason: 'Quality gate failed' }),
     row(run.date, 'deferred', { disposition: 'carried over', reason: 'Night window ended' }),
     row(run.date, 'historical', { reason: 'carried over at gate: deadline' }),
     row(run.date, 'pending', { status: 'queued' }),
+    row(run.date, 'unclaimed', { disposition: 'carried over', reason: 'carried over at prepare: deadline' }),
   ]) ledger.save(item);
   run.draft = 'https://example.test/pull/9';
   const report = renderReport(run, ledger);
@@ -34,7 +35,8 @@ test('reports count skipped issues by reason and name only completed jobs indivi
   assert.match(report, /\*\*Carried over:\*\* deferred-issue — Night window ended/);
   assert.match(report, /\*\*Carried over:\*\* historical-issue — carried over at gate: deadline/);
   assert.match(report, /## Skipped issues\n- No reason recorded — 1 issue\n- Unsupported \\\[source\\\] file — 3 issues/);
-  assert.doesNotMatch(report, /quiet[1-3]|skipped3-issue|pending-issue/);
+  assert.match(report, /Never started:\*\* 2 jobs/);
+  assert.doesNotMatch(report, /quiet[1-3]|skipped3-issue|pending-issue|unclaimed-issue|long diagnostic/);
 });
 
 test('finalizing a night persists the carried-over disposition in the ledger', t => {

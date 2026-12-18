@@ -34,7 +34,7 @@ export interface Ops {
   gate(item: Item, plan: Plan, pr: PR): Promise<Gate>;
   reject(pr: PR): void;
   ready(number: number): void;
-  merge(number: number, sha: string): void;
+  merge(number: number, sha: string, item: Item, plan: Plan): void;
   refresh(item: Item): Promise<boolean | Record<string, boolean>>;
   deleteBranch?(plan: Plan, sha: string): boolean;
   close(plan: Plan): void;
@@ -50,7 +50,7 @@ export function operations(deps: {
   const branch = (plan: Plan) => itemBranch(plan, deps.date);
   const verifier = new Verification(trees, checks, name);
   const path = (plan: Plan) => trees.path(name(plan));
-  const expected = (stage: 'pin' | 'fix', item: Item) => stage === 'pin' ? item.base! : item.fixBase ?? item.witnessSha!;
+  const expected = (stage: 'pin' | 'fix', item: Item) => stage === 'pin' ? item.pinBase ?? item.base! : item.fixBase ?? item.witnessSha!;
   const withFix = (item: Item, plan: Plan, blob: string | undefined) => {
     const root = trees.open(name(plan), expected('fix', item), branch(plan));
     if (blob) restoreBlob(root, plan.file, blob);
@@ -66,7 +66,7 @@ export function operations(deps: {
     prepare: (item, plan) => { trees.open(name(plan), item.base!, branch(plan)); },
     existing: (item, plan) => verifier.prove(trees.open(name(plan), item.base!, branch(plan)), item.base!, plan),
     edit: (stage, item, plan) => {
-      const root = stage === 'fix' ? withFix(item, plan, item.fixBaseBlob) : trees.open(name(plan), item.base!, branch(plan));
+      const root = stage === 'fix' ? withFix(item, plan, item.fixBaseBlob) : trees.open(name(plan), expected(stage, item), branch(plan));
       return tirion(root, deps.clean(prompt(stage, plan, item.reason, item.advice)), deps.tirionTimeout?.());
     },
     validate(stage, item, plan) {
@@ -87,9 +87,18 @@ export function operations(deps: {
     },
     snapshot: plan => fileBlob(path(plan), plan.file, true),
     fixCommit(item, plan) {
-      const root = withFix(item, plan, item.fixBlob);
-      const sha = commit(root, plan.file, `Alibi fix: ${plan.itemId}`);
+      const parent = item.fixBase ?? item.priorFixHead;
+      const root = parent ? trees.open(name(plan), parent, branch(plan)) : withFix(item, plan, item.fixBlob);
+      const paths = [plan.file];
+      if (parent && item.priorFixHead && !item.fixBase) {
+        const witness = witnessPath(plan);
+        git(root, '--literal-pathspecs', 'restore', `--source=${item.witnessSha!}`, '--worktree', '--', witness);
+        paths.push(witness);
+      }
+      if (parent) restoreBlob(root, plan.file, item.fixBlob!);
+      const sha = commit(root, paths, `Alibi fix: ${plan.itemId}`);
       if (git(root, 'rev-parse', `${sha}:${plan.file}`) !== item.fixBlob) throw new Error('Committed file differs from the verified fix');
+      if (item.witnessHash && witnessHash(root, plan) !== item.witnessHash) throw new Error('Committed witness differs from the verified test');
       return sha;
     },
     prove: (item, plan) => verifier.prove(trees.open(name(plan), item.witnessSha!, branch(plan)), item.witnessSha!, plan, witnessPath(plan)),
@@ -103,10 +112,10 @@ export function operations(deps: {
     clearRejection: number => github.clearRejection(number),
     draft: pr => github.draft(pr),
     pr: number => github.view(number),
-    gate: (item, plan, pr) => sonar.gate(path(plan), item.fixSha!, pr, deps.lcov(plan.itemId)),
+    gate: (item, plan, pr) => sonar.gate(path(plan), item.fixSha!, pr, deps.lcov(plan.itemId), { base: item.base!, file: plan.file }),
     reject: pr => github.reject(pr),
     ready: number => github.ready(number),
-    merge: (number, sha) => github.merge(number, sha),
+    merge: (number, sha, item, plan) => github.merge(number, sha, prReview(deps.project, night, item, plan, deps.clean)),
     refresh: deps.refresh,
     deleteBranch: (plan, sha) => deleteJobBranch(trees.target, branch(plan), sha),
     close: plan => { trees.close(`${name(plan)}-mutants`); trees.close(name(plan)); },

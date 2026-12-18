@@ -18,6 +18,7 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
   if (analysis && item.gateResult) analysis.searchParams.set('analysisId', item.gateResult.analysisId);
   const [preserve, legacyMessage] = plan.preserve.split(' SonarQube finding: ');
   const witness = item.witnessChecks?.find(check => check.name === 'mutants');
+  const typeProof = item.fixChecks?.find(check => check.name === 'emitted JavaScript' && check.ok);
   const checks = [...item.witnessChecks ?? [], ...item.fixChecks ?? []];
   const gateStatus = item.gateResult?.ok ? 'OK' : 'ERROR';
   return {
@@ -27,7 +28,8 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
       `**Finding:** ${literal(plan.message ?? legacyMessage ?? 'See the linked SonarQube issue.')}`,
       `**Location:** ${literal(plan.file)}:${plan.line}`,
       `**Preserved:** ${literal(preserve)}`,
-      `**Witness:** ${witness ? literal(witness.detail.replace(/(\d+ of \d+) caught/, '$1 breaks caught')) : 'Not recorded'}`,
+      typeProof ? `**Type-only proof:** ${literal(typeProof.detail)}; no mutants required.`
+        : `**Witness:** ${witness ? literal(witness.detail.replace(/(\d+ of \d+) caught/, '$1 breaks caught')) : 'Not recorded'}`,
       `**Reworks:** ${item.reworks}`, '',
       '**Checks run**', ...checks.map(check => `- ${literal(check.name)}: ${check.ok ? 'passed' : 'failed'} — ${literal(check.detail)}`),
       '', ...(plan.findings?.map(issue => `- ${link(issue.key)}: ${literal(plan.file)}:${issue.line} — ${literal(issue.message)}`)

@@ -10,6 +10,7 @@ export const planSchema = z.object({
   file: z.string().min(1), line: z.number().int().positive(), functionName: z.string().min(1),
   risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1), message: z.string().min(1).optional(),
   functionId: z.string().min(1).optional(), findings: z.array(issueSchema).min(1).optional(),
+  proof: z.literal('type-only').optional(),
 });
 export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
 export const verdictSchema = z.object({

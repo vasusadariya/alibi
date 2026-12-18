@@ -39,7 +39,7 @@ export class Checks {
     }
     args.push(witness ?? 'tests/*.test.ts');
     const result = await testCommand(join(root, 'node_modules', '.bin', 'tsx'), args, root, this.env(root), this.state, 120_000, this.owner);
-    if (result.code === null && !result.timedOut) throw new Error('Test process exited due to a signal');
+    if (result.unavailable) return { name: 'test process', ok: false, detail: result.unavailable, caught: false, unavailable: true };
     if (result.code === 0 && lcov && !/^SF:.+/m.test(readFileSync(lcov, 'utf8'))) throw new Error('Tests did not produce LCOV source records');
     const failed = result.code !== 0;
     const detail = failed ? evidence(testFailure(result), this.clean, root) : 'Tests passed';

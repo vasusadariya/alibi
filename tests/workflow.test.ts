@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { childEnv } from '../src/config.ts';
 import { test } from 'node:test';
 import { fakeItem, fixSha, otherSha } from './fake-item.ts';
-import { gateDecision, gateEvidence, scanRefArgs } from '../src/sonar.ts';
+import { coverageOnly, gateDecision, gateEvidence, scanRefArgs, uncoveredChanges } from '../src/sonar.ts';
 import { prompt } from '../src/tirion.ts';
 
 for (const failure of ['error', 'timeout', 'not computed', 'scanner disagreement', 'wrong SHA']) {
@@ -223,6 +223,92 @@ test('a changed witness rejects the fix before the gate', async t => {
   await f.run();
   assert.equal(f.calls.gates, 0);
   assert.equal(f.saved().reason, 'Witness file changed');
+});
+
+test('PR polling distinguishes known older heads, unknown commits, closure and propagation timeout', async t => {
+  for (const mode of ['lag', 'unknown', 'closed', 'timeout']) {
+    const f = fakeItem(t);
+    f.update({ pr: f.pr.number, pushedHeads: [otherSha] });
+    f.pr.headRefOid = mode === 'unknown' ? 'c'.repeat(40) : otherSha;
+    if (mode === 'closed') f.pr.state = 'CLOSED';
+    let time = 0;
+    const run = () => f.run({ headClock: { now: () => time, async sleep(ms) {
+      time += ms;
+      if (mode === 'lag' && time >= 6_000) f.pr.headRefOid = fixSha;
+    } } });
+    if (mode === 'lag') {
+      await run();
+      assert.equal(f.saved().status, 'merged');
+      assert.equal(time, 6_000);
+    } else {
+      await assert.rejects(run(), mode === 'timeout' ? /did not update within 60 seconds/ : /head moved or PR closed/);
+      assert.equal(f.calls.gates, 0);
+      assert.equal(time, mode === 'timeout' ? 60_000 : 0);
+    }
+    assert.equal(f.saved().reworks, 0);
+  }
+});
+
+test('a coverage-only retry survives interruption and pins, proves on old code, fixes and gates again', async t => {
+  const f = fakeItem(t);
+  const newHead = 'c'.repeat(40);
+  const edit = f.ops.edit;
+  const stages: string[] = [];
+  const detail = 'new_coverage: 71.4\nUncovered changed lines: 5, 7';
+  f.ops.gate = async item => item.reworks ? { ok: true, sha: newHead, analysisId: 'rerun' }
+    : { ...rejected(detail), coverageOnly: true };
+  f.ops.fixCommit = item => item.reworks ? newHead : fixSha;
+  f.ops.push = item => { f.pr.headRefOid = item.fixSha!; };
+  f.ops.edit = async (...args) => {
+    if (args[1].reworks) throw new Error('interrupted before second edit');
+    return edit(...args);
+  };
+  await assert.rejects(f.run(), /interrupted before second edit/);
+  assert.equal(f.saved().step, 'pin');
+  assert.equal(f.saved().priorFixHead, fixSha);
+  assert.equal(f.saved().pinBase, otherSha);
+  f.restart();
+  f.ops.edit = async (...args) => {
+    stages.push(args[0]);
+    if (args[0] === 'pin') assert.equal(args[1].reason, detail);
+    return edit(...args);
+  };
+  f.ops.prove = async item => {
+    stages.push('prove');
+    assert.equal(item.witnessSha, otherSha);
+    assert.equal(item.fixBase, undefined);
+    return [{ name: 'old code test', ok: true, detail: 'passed' }];
+  };
+  await f.run();
+  assert.deepEqual(stages, ['pin', 'prove', 'fix']);
+  assert.equal(f.saved().status, 'merged');
+  assert.deepEqual(f.saved().pushedHeads, [fixSha, newHead]);
+});
+
+test('coverage retry is keyed to the sole failed metric, with changed uncovered lines and branches', () => {
+  const coverage = { status: 'ERROR', metricKey: 'new_coverage' };
+  assert.equal(coverageOnly([coverage, { status: 'OK', metricKey: 'new_violations' }]), true);
+  assert.equal(coverageOnly([coverage, { status: 'ERROR', metricKey: 'new_violations' }]), false);
+  assert.equal(coverageOnly([]), false);
+  assert.deepEqual(uncoveredChanges('/project', 'src/a.ts', '@@ -3 +5,4 @@',
+    'SF:src/a.ts\nDA:4,0\nDA:5,0\nDA:6,3\nBRDA:6,0,1,-\nDA:8,2\nend_of_record\nSF:src/b.ts\nDA:8,0'), [5, 6]);
+});
+
+test('permission refusals never call the Verifier and retry with file tools only', async t => {
+  const f = fakeItem(t);
+  const edit = f.ops.edit;
+  f.ops.edit = async (...args) => {
+    const [stage, item] = args;
+    if (!item.reworks) return { started: true, code: 1, classification: 'permission_fail' };
+    assert.match(item.advice!, /only file reading and editing tools, with no shell commands/);
+    assert.match(prompt(stage, f.item.plan!, item.reason, item.advice), /no shell commands/);
+    return edit(...args);
+  };
+  // A permission refusal has fixed advice, including when other check advice is disabled.
+  const reasonSeen: string[] = [];
+  await f.run({ explain: async verdict => { reasonSeen.push(verdict.explanation); return undefined; } });
+  assert.deepEqual(reasonSeen, []);
+  assert.equal(f.saved().status, 'merged');
 });
 
 for (const status of ['merged', 'dropped', 'skipped'] as const) {

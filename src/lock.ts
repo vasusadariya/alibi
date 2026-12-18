@@ -39,9 +39,13 @@ export function ownsRunLock(path: string, pid: number): boolean {
   return owner(path) === pid && alive(pid);
 }
 
+export const processGroupAlive = (pid: number): boolean => alive(pid, true);
+
+export class TestBusy extends Error {}
+
 export function checkTestLock(path: string): void {
   const pid = owner(path);
   if (pid === undefined) return;
-  if (alive(pid, true)) throw new Error(`A previous Alibi test process is still running (PID ${pid})`);
-  unlinkSync(path);
+  if (alive(pid, true)) throw new TestBusy(`A previous Alibi test process is still running (PID ${pid})`);
+  // Only claimLock reclaims stale owners, under the SQLite transaction.
 }

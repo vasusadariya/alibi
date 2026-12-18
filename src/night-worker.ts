@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { present, readConfig, redactEnv } from './config.ts';
 import { omegaCrew } from './crew.ts';
 import { Ledger } from './ledger.ts';
-import { checkTestLock, claimLock, ownsRunLock } from './lock.ts';
+import { claimLock, ownsRunLock } from './lock.ts';
 import { createLog, message } from './log.ts';
 import { NightControl, realClock } from './night-control.ts';
 import { NightLoop } from './night-loop.ts';
@@ -37,8 +37,6 @@ async function worker(date: string, owner: number): Promise<void> {
       // Omega's detached group can outlive the old worker. Do not even construct
       // the runtime (which inspects the worktree) while that group can still write.
       checkTirionLock(folder);
-      // A detached test from a dead worker still owns the database lock.
-      await control.retry('wait for previous test process', () => checkTestLock(join(folder, 'test.lock')));
       const ports = runtime(config, ledger, folder, date, (event, data) => {
         control.save();
         emit(event, data);

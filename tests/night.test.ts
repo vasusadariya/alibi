@@ -11,7 +11,7 @@ const sha = 'a'.repeat(40);
 const stopFrom = (message: string) => new RegExp(message, 'i');
 
 for (const [field, value, expected] of [
-  ['jobs', 30, 'job limit'], ['edits', 120, 'launch limit'],
+  ['jobs', 80, 'job limit'], ['edits', 200, 'launch limit'],
 ] as const) {
   test(`brake: ${field}`, async t => {
     const f = fakeNight(t);
@@ -129,7 +129,7 @@ test('a process killed during planning resumes the persisted planning batch', as
 });
 
 test('night option overrides accept both options without changing their defaults', () => {
-  assert.deepEqual(nightOptions([]), { hours: 6.5, maxItems: 30 });
+  assert.deepEqual(nightOptions([]), { hours: 6.5, maxItems: 80 });
   assert.deepEqual(nightOptions(['--hours', '0.5', '--max-items', '2']), { hours: 0.5, maxItems: 2 });
   for (const args of [['--hours'], ['--hours', 'NaN'], ['--max-items', '1.5'], ['--hours', '1', '--hours', '2']]) {
     assert.throws(() => nightOptions(args), /Invalid/);

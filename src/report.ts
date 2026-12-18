@@ -29,10 +29,12 @@ function fixes(items: Item[]): string[] {
     const keys = issueKeys(item);
     const unconfirmed = keys.filter(key => (item.closures?.[key] ?? item.issueClosed) !== true);
     const name = inline(`${item.plan?.rule ?? 'Job'}: ${item.plan?.functionName ?? item.id}`);
-    const mutantCheck = item.witnessChecks?.find(check => check.name === 'mutants')?.detail ?? 'Witness result not recorded';
+    const typeProof = item.fixChecks?.find(check => check.name === 'emitted JavaScript' && check.ok);
+    const proof = typeProof ? `${typeProof.detail}; typecheck, suite and exact gate passed`
+      : item.witnessChecks?.find(check => check.name === 'mutants')?.detail ?? 'Witness result not recorded';
     const pr = item.prUrl ? ` — [PR #${item.pr}](${item.prUrl})` : '';
     const closure = unconfirmed.length ? `; closure unconfirmed: ${unconfirmed.map(inline).join(', ')}` : '';
-    return `- ${name} (${keys.map(inline).join(', ')})${pr} — ${inline(mutantCheck)}${closure}`;
+    return `- ${name} (${keys.map(inline).join(', ')})${pr} — ${inline(proof)}${closure}`;
   });
 }
 
@@ -56,12 +58,16 @@ function carriedOver(item: Item): boolean {
 function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
   const jobs: string[] = [];
   const skipped = new Map<string, Set<string>>();
+  let unstarted = 0;
   for (const item of items) {
+    if (item.status === 'queued' || (carriedOver(item) && !item.base && (item.reason?.startsWith('carried over at prepare:')))) { unstarted++; continue; }
     if (item.status === 'dropped' || carriedOver(item)) {
       let label = 'Dropped';
       if (item.status === 'skipped') label = 'Carried over';
       else if (item.disposition === 'blocked') label = 'Blocked';
-      jobs.push(`- **${label}:** ${issueKeys(item).map(inline).join(', ')} — ${inline(item.reason ?? 'No reason recorded')}`);
+      let reason = (item.reason ?? 'No reason recorded').split(/\r?\n/, 1)[0].trim();
+      if (reason.length > 110) reason = `${reason.slice(0, 107).trimEnd()}…`;
+      jobs.push(`- **${label}:** ${issueKeys(item).map(inline).join(', ')} — ${inline(reason)}`);
     } else if (item.status === 'skipped') {
       const reason = item.reason ?? 'No reason recorded';
       const keys = skipped.get(reason) ?? new Set<string>();
@@ -69,6 +75,7 @@ function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
       skipped.set(reason, keys);
     }
   }
+  if (unstarted) jobs.push(`- **Never started:** ${unstarted} ${unstarted === 1 ? 'job' : 'jobs'}`);
   const skips = [...skipped].sort(([a], [b]) => a.localeCompare(b)).map(([reason, keys]) => {
     const unit = keys.size === 1 ? 'issue' : 'issues';
     return `- ${inline(reason)} — ${keys.size} ${unit}`;

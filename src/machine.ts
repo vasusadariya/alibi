@@ -1,9 +1,10 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Ops } from './item-operations.ts';
 import { Ledger } from './ledger.ts';
 import type { Item, Step } from './ledger.ts';
 import { message } from './log.ts';
 import type { Emit } from './log.ts';
-import { itemBranch, planSchema, terminal, verdictSchema, type Check, type Plan, type PR, type Verdict } from './model.ts';
+import { itemBranch, planSchema, terminal, verdictSchema, type Check, type Plan, type PR, type Verdict, witnessPath } from './model.ts';
 import { evidence } from './evidence.ts';
 import { Halt, healthy, JobStopped, NightStop, Outage, retryService } from './service.ts';
 import type { Health, Pause, Retry } from './service.ts';
@@ -11,7 +12,8 @@ import { issueKeys } from './jobs.ts';
 import { permissionRefused, tirionOutage, type Edit } from './tirion.ts';
 
 export type MachineControls = { retry?: Retry; boundary?: () => void; launch?: () => void;
-  explain?: (verdict: Verdict) => Promise<string | undefined> };
+  explain?: (verdict: Verdict, file: string) => Promise<string | undefined>;
+  headClock?: { now(): number; sleep(ms: number): Promise<unknown> } };
 
 export const maxReworks = 2;
 const edited = (ok: boolean, detail: string): Check => ({ name: 'Tirion edit', ok, detail });
@@ -72,18 +74,25 @@ export class Machine {
     try { await this.effect('remove stopped job worktrees', () => this.ops.close(this.plan)); }
     catch (error) { this.record('worktree cleanup unavailable', { detail: message(error) }); }
   }
-  async verdict(stage: 'witness' | 'fix' | 'gate', checks: Check[]): Promise<boolean> {
+  async verdict(stage: 'witness' | 'fix' | 'gate', checks: Check[], coverageOnly = false): Promise<boolean> {
     const failed = checks.filter(check => !check.ok);
     const explanation = evidence(failed.length ? failed.map(check => check.detail).join('\n') : `${stage} checks passed`, this.ledger.clean);
     const verdict = verdictSchema.parse({ itemId: this.plan.itemId, stage, ok: failed.length === 0, checks, explanation });
     this.record('handoff', { verdict });
     if (verdict.ok) return true;
-    const advice = await this.controls.explain?.(verdict);
+    const witnessRetry = stage === 'witness' || coverageOnly;
+    const permanent = failed.some(check => check.name === 'emitted JavaScript');
+    const advice = permanent ? undefined : failed.some(check => check.detail === 'Tirion permission refused')
+      ? 'Use only file reading and editing tools, with no shell commands.'
+      : await this.controls.explain?.({ ...verdict, stage: coverageOnly ? 'witness' : stage }, witnessRetry ? witnessPath(this.plan) : this.plan.file);
     const cause = `${stage}: ${failed.map(check => check.name === 'Tirion edit' ? check.detail : check.name).join(', ')}`;
-    if (this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
+    if (permanent || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
     else {
-      this.save({ step: stage === 'witness' ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
-        fixBase: this.item.fixSha ?? this.item.fixBase, fixBaseBlob: this.item.fixBlob ?? this.item.fixBaseBlob,
+      this.save({ step: witnessRetry ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
+        ...(coverageOnly ? { pinBase: this.item.witnessSha, priorFixHead: this.item.fixSha,
+          existingChecks: undefined, witnessHash: undefined, witnessChecks: undefined } : {}),
+        fixBase: witnessRetry ? undefined : this.item.fixSha ?? this.item.fixBase,
+        fixBaseBlob: witnessRetry ? undefined : this.item.fixBlob ?? this.item.fixBaseBlob,
         fixBlob: undefined, fixSha: undefined, gatedSha: undefined, analysisId: undefined,
         mergeStarted: false, gateResult: undefined, fixChecks: undefined });
       this.record('retry', { detail: explanation, reworks: this.item.reworks });
@@ -137,6 +146,10 @@ export class Machine {
     return first;
   }
   async pin(): Promise<void> {
+    if (this.plan.proof === 'type-only' && !this.item.pinBase) {
+      this.save({ witnessSha: this.item.base, status: 'witnessed', step: 'fix' });
+      return;
+    }
     if (this.item.reworks === 0) {
       const existing = await this.effect('probe existing tests', () => this.ops.existing(this.item, this.plan));
       this.record('existing tests', { checks: existing });
@@ -175,14 +188,36 @@ export class Machine {
   }
   private async requireOpenHead(pr: PR, sha: string): Promise<void> {
     if (pr.state === 'OPEN' && pr.headRefOid === sha) return;
+    if (pr.state === 'OPEN' && this.item.pushedHeads?.includes(pr.headRefOid)) {
+      throw new JobStopped('PR head is still showing an earlier Alibi commit; no scan or merge', 'blocked');
+    }
     if (pr.state === 'OPEN' && !pr.isDraft) await this.service('restore draft after head move', () => this.ops.draft(pr));
     throw new JobStopped('PR head moved or PR closed; dropped without merging or spending a rework');
+  }
+  private async waitForHead(number: number, sha: string): Promise<PR> {
+    const { now, sleep } = this.controls.headClock ?? { now: Date.now, sleep: this.pause ?? delay };
+    const deadline = now() + 60_000;
+    while (true) {
+      const pr = await this.service('read PR for gate', () => this.readPR(number));
+      if (pr.state !== 'OPEN' || pr.headRefOid === sha || !this.item.pushedHeads?.includes(pr.headRefOid)) {
+        await this.requireOpenHead(pr, sha);
+        return pr;
+      }
+      this.controls.boundary?.();
+      const remaining = deadline - now();
+      if (remaining <= 0) throw new JobStopped('PR head did not update within 60 seconds; no scan or merge', 'blocked');
+      const ms = Math.min(2_000, remaining);
+      this.record('PR head propagation wait', { expected: sha, observed: pr.headRefOid, ms });
+      await sleep(ms);
+    }
   }
   async gate(): Promise<void> {
     const { item, plan, ops } = this;
     if (!item.fixSha) this.save({ fixSha: await this.effect('commit verified fix', () => ops.fixCommit(item, plan)) });
     const sha = item.fixSha!;
     if (!item.pr || !item.gateResult) {
+      // Persist the intended push before the effect so a lost response cannot erase our head history.
+      this.save({ pushedHeads: [...new Set([...(item.pushedHeads ?? []), ...(item.pr && item.fixBase ? [item.fixBase] : []), sha])] });
       await this.service('push verified fix', () => ops.push(item, plan));
       if (!item.pr) {
         const opened = await this.service('open or reuse draft', () => ops.open(item, plan));
@@ -191,8 +226,7 @@ export class Machine {
       }
     }
     const number = item.pr!;
-    const pr = await this.service('read PR for gate', () => this.readPR(number));
-    await this.requireOpenHead(pr, sha);
+    const pr = await this.waitForHead(number, sha);
     if (!pr.isDraft) throw new JobStopped('PR is no longer a draft');
     if (!item.gateResult) {
       const result = await this.service('scan exact PR commit', async () => {
@@ -205,17 +239,11 @@ export class Machine {
     }
     const result = item.gateResult!;
     if (result.sha !== sha || !result.analysisId) throw new Error('Saved gate verdict does not match the fix commit');
-    const current = await this.service('confirm PR head after gate', () => this.readPR(number));
-    await this.requireOpenHead(current, sha);
+    const current = await this.waitForHead(number, sha);
     await this.service('update PR review', () => ops.review(item, plan, current));
     if (!result.ok) {
-      const latest = await this.service('leave rejected draft', () => {
-        const draft = this.readPR(number);
-        if (draft.state === 'OPEN' && draft.headRefOid === sha) ops.reject(draft);
-        return draft;
-      });
-      await this.requireOpenHead(latest, sha);
-      await this.verdict('gate', [gateCheck(false, result.detail)]);
+      await this.service('leave rejected draft', async () => ops.reject(await this.waitForHead(number, sha)));
+      await this.verdict('gate', [gateCheck(false, result.detail)], result.coverageOnly === true);
       return;
     }
     await this.service('remove stale rejection label', () => ops.clearRejection(number));
@@ -225,7 +253,12 @@ export class Machine {
   async merge(): Promise<void> {
     const { pr, gatedSha } = this.item;
     if (!pr || !gatedSha || gatedSha !== this.item.fixSha || !this.item.analysisId) throw new Error('No exact-commit gate authorization');
-    const current = await this.service('squash merge exact SHA', () => this.tryMerge(pr, gatedSha));
+    const current = await this.service('squash merge exact SHA', async () => {
+      const observed = await this.tryMerge(pr, gatedSha);
+      if (observed.state !== 'OPEN' || observed.headRefOid === gatedSha) return observed;
+      await this.waitForHead(pr, gatedSha);
+      throw new Error('PR head recovered; re-read before attempting the exact-SHA merge');
+    });
     if (current.state !== 'MERGED') await this.requireOpenHead(current, gatedSha);
     if (current.state !== 'MERGED' || current.headRefOid !== gatedSha || !this.item.mergeStarted) {
       throw new JobStopped('PR was merged externally or its merged head differs from the verified commit');
@@ -246,7 +279,7 @@ export class Machine {
     if (pr.isDraft) throw new Error('PR is still a draft after marking ready');
     this.controls.boundary?.();
     this.save({ mergeStarted: true });
-    this.ops.merge(number, sha);
+    this.ops.merge(number, sha, this.item, this.plan);
     const merged = this.readPR(number);
     if (merged.state === 'OPEN' && merged.headRefOid === sha) throw new Error('GitHub did not confirm the merge');
     return merged;
