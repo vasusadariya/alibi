@@ -6,13 +6,15 @@ import type { Item } from './ledger.ts';
 import type { MachineControls } from './machine.ts';
 import { terminal } from './model.ts';
 import type { NightControl } from './night-control.ts';
-import { Halt, NightStop } from './service.ts';
+import { nightLimits } from './config.ts';
+import { Halt, JobStopped, NightStop } from './service.ts';
 
 export type Snapshot = { sha: string; jobs: Job[]; issues: number };
 export type LoopPorts = {
   snapshot(mode: 'item' | 'current' | 'list'): Promise<Snapshot>;
   execute(item: Item, controls: MachineControls): Promise<void>;
   ask: Ask;
+  baseline?(): Promise<void>;
 };
 
 export class NightLoop {
@@ -29,6 +31,7 @@ export class NightLoop {
       for (;;) {
         // Bookkeeping of a terminal job is safe even if a stop arrived after its last step.
         if (this.run.active) await this.runActive();
+        await this.recheckBaseline();
         this.control.boundary();
         const snapshot = await this.snapshot();
         await this.discover(snapshot.jobs);
@@ -50,7 +53,9 @@ export class NightLoop {
   }
 
   private async snapshot(): Promise<Snapshot> {
-    const mode = !this.run.baseline ? 'item' : this.run.rescan ? 'list' : 'current';
+    let mode: 'item' | 'list' | 'current' = 'current';
+    if (!this.run.baseline) mode = 'item';
+    else if (this.run.rescan) mode = 'list';
     const result = await this.ports.snapshot(mode);
     this.run.before ??= result.issues;
     this.run.after = result.issues;
@@ -122,20 +127,44 @@ export class NightLoop {
     this.control.record('job refreshed', { sha: snapshot.sha, findings: job.findings, mutants: job.info.mutants.length });
   }
 
+  private async recheckBaseline(): Promise<void> {
+    if ((this.run.failures?.count ?? 0) < nightLimits.failures) return;
+    if (!this.ports.baseline) throw new Error('Missing night baseline check');
+    this.control.record('baseline recheck', { detail: this.run.failures?.cause });
+    await this.ports.baseline();
+    this.run.failures = undefined;
+    this.control.record('baseline recovered', { detail: 'Baseline tests and typecheck passed; drop streak reset' });
+  }
+
+  private async execute(item: Item): Promise<void> {
+    try {
+      await this.ports.execute(item, {
+        retry: this.control.retry, boundary: this.control.boundary, launch: this.control.launch,
+        explain: verdict => explainRejection(verdict, this.ports.ask, `${this.run.date}:${item.id}:${verdict.stage}:${item.reworks}`,
+          this.ledger.clean, (event, data) => this.control.record(event, data)),
+      });
+    } catch (error) {
+      if (!(error instanceof JobStopped)) throw error;
+      const latest = this.ledger.item(item.id, this.run.date)!;
+      const status = latest.outcome === 'merged' ? 'merged' : 'dropped';
+      this.ledger.save(latest, { status, disposition: error.disposition, reason: error.message,
+        failureCause: error.disposition ?? error.message });
+      this.control.record(error.disposition ?? 'dropped', { detail: error.message });
+    }
+  }
+
   private async runActive(): Promise<void> {
     const item = this.ledger.item(this.run.active!, this.run.date);
     if (!item) throw new Error('Active job is missing from the ledger');
     if (!terminal(item.status)) {
       this.control.boundary();
-      await this.ports.execute(item, {
-        retry: this.control.retry, boundary: this.control.boundary, launch: this.control.launch, rejected: this.control.rejected,
-        explain: verdict => explainRejection(verdict, this.ports.ask, `${this.run.date}:${item.id}:${verdict.stage}:${item.reworks}`,
-          this.ledger.clean, (event, data) => this.control.record(event, data)),
-      });
+      await this.execute(item);
     }
     const latest = this.ledger.item(item.id, this.run.date)!;
     if (!terminal(latest.status)) throw new Error('Job execution returned without an outcome');
-    if (latest.status === 'merged') this.run.failures = undefined;
+    if (latest.status === 'dropped' && !latest.disposition) {
+      this.control.dropped(latest.failureCause ?? latest.reason ?? 'unknown', latest.id);
+    } else if (latest.disposition !== 'blocked') this.run.failures = undefined;
     this.run.active = undefined;
     this.run.rescan = latest.status !== 'merged' || !latest.branchRefreshed;
     this.control.save();

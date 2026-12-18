@@ -33,8 +33,11 @@ export const terminal = (status: Status): status is Outcome => ['merged', 'dropp
 export const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 export const itemId = (...parts: string[]) => hash(JSON.stringify(parts)).slice(0, 16);
 export const witnessPath = (plan: Plan) => `tests/alibi-${plan.itemId}.test.ts`;
-export const nightBranch = (date: string) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid run date');
-  return `branch-night-${date}`;
+export const runIdPattern = /\d{4}-\d{2}-\d{2}(?:-(?:[2-9]|[1-9]\d+))?/;
+export const validRunId = new RegExp(`^${runIdPattern.source}$`);
+const checkedRunId = (date: string) => {
+  if (!validRunId.test(date)) throw new Error('Invalid run ID');
+  return date;
 };
-export const itemBranch = (plan: Plan, date?: string) => `alibi/${date ? `${nightBranch(date).slice('branch-night-'.length)}-` : ''}${plan.itemId}`;
+export const nightBranch = (date: string) => `branch-night-${checkedRunId(date)}`;
+export const itemBranch = (plan: Plan, date?: string) => ['alibi/', date ? checkedRunId(date) + '-' : '', plan.itemId].join('');

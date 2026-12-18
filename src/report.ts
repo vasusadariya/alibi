@@ -21,7 +21,7 @@ function duration(ms: number): string {
   return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m ${seconds % 60}s`;
 }
 
-const inline = (value: string) => value.replace(/[\r\n]+/g, ' ').replace(/[\\<>\[\]`@]/g, '\\$&');
+const inline = (value: string) => value.replace(/[\r\n]+/g, ' ').replace(/[\\<>[\]`@]/g, String.raw`\$&`);
 const merged = (items: Item[]) => items.filter(item => item.status === 'merged');
 
 function fixes(items: Item[]): string[] {
@@ -30,8 +30,9 @@ function fixes(items: Item[]): string[] {
     const unconfirmed = keys.filter(key => (item.closures?.[key] ?? item.issueClosed) !== true);
     const name = inline(`${item.plan?.rule ?? 'Job'}: ${item.plan?.functionName ?? item.id}`);
     const mutantCheck = item.witnessChecks?.find(check => check.name === 'mutants')?.detail ?? 'Witness result not recorded';
-    return `- ${name} (${keys.map(inline).join(', ')})${item.prUrl ? ` — [PR #${item.pr}](${item.prUrl})` : ''}`
-      + ` — ${inline(mutantCheck)}${unconfirmed.length ? `; closure unconfirmed: ${unconfirmed.map(inline).join(', ')}` : ''}`;
+    const pr = item.prUrl ? ` — [PR #${item.pr}](${item.prUrl})` : '';
+    const closure = unconfirmed.length ? `; closure unconfirmed: ${unconfirmed.map(inline).join(', ')}` : '';
+    return `- ${name} (${keys.map(inline).join(', ')})${pr} — ${inline(mutantCheck)}${closure}`;
   });
 }
 
@@ -45,15 +46,49 @@ function tokens(ledger: Ledger, date: string): number {
   }, 0);
 }
 
+function carriedOver(item: Item): boolean {
+  if (item.status !== 'skipped') return false;
+  if (item.disposition !== undefined) return item.disposition === 'carried over';
+  // Older ledgers recorded this disposition only in the reason.
+  return item.reason?.startsWith('carried over at ') ?? false;
+}
+
+function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
+  const jobs: string[] = [];
+  const skipped = new Map<string, Set<string>>();
+  for (const item of items) {
+    if (item.status === 'dropped' || carriedOver(item)) {
+      let label = 'Dropped';
+      if (item.status === 'skipped') label = 'Carried over';
+      else if (item.disposition === 'blocked') label = 'Blocked';
+      jobs.push(`- **${label}:** ${issueKeys(item).map(inline).join(', ')} — ${inline(item.reason ?? 'No reason recorded')}`);
+    } else if (item.status === 'skipped') {
+      const reason = item.reason ?? 'No reason recorded';
+      const keys = skipped.get(reason) ?? new Set<string>();
+      for (const key of issueKeys(item)) keys.add(key);
+      skipped.set(reason, keys);
+    }
+  }
+  const skips = [...skipped].sort(([a], [b]) => a.localeCompare(b)).map(([reason, keys]) => {
+    const unit = keys.size === 1 ? 'issue' : 'issues';
+    return `- ${inline(reason)} — ${keys.size} ${unit}`;
+  });
+  return { jobs, skips };
+}
+
+const orNone = (rows: string[]) => rows.length ? rows : ['None.'];
+
 export function renderReport(run: Run, ledger: Ledger): string {
   const items = ledger.items(run.date);
   const changes = fixes(items);
-  const other = items.filter(item => item.status !== 'merged');
+  const { jobs, skips } = otherOutcomes(items);
+  const draft = run.draft ? `[Review the draft](${run.draft})` : inline(run.draftNote ?? 'Draft PR not yet reconciled');
   return [ `# Alibi — ${run.date}`, '', `**Stop:** ${inline(run.stop ?? 'Unknown')}`,
-    `**Needs you:** ${run.draft ? `[Review the draft](${run.draft})` : inline(run.draftNote ?? 'Draft PR not yet reconciled')}`,
+    `**Needs you:** ${draft}`,
     ...(run.outage ? [`**Outstanding outage:** ${inline(run.outage.detail)}`] : []),
-    '', '## Merged', ...(changes.length ? changes : ['None.']), '', '## Dropped, skipped or carried over',
-    ...(other.length ? other.map(item => `- ${issueKeys(item).map(inline).join(', ')} — ${inline(item.reason ?? item.status)}`) : ['None.']),
+    '', '## Merged', ...orNone(changes),
+    '', '## Dropped, blocked or carried over', ...orNone(jobs),
+    '', '## Skipped issues', ...orNone(skips),
     '', '## Run totals',
     `- Start: ${new Date(run.start).toISOString()}; end: ${new Date(run.end ?? run.since).toISOString()}`,
     `- Total: ${duration((run.end ?? run.since) - run.start)}; working: ${duration(run.time.working)}; idle: ${duration(run.time.idle)}; outage wait: ${duration(run.time.outage)}; paused: ${duration(run.time.paused)}`,
@@ -89,8 +124,8 @@ function carryOver(ledger: Ledger, run: Run, ports: ReportPorts, emit: Emit): vo
       ledger.save(item, { status: 'merged', outcome: 'merged', prUrl: pr?.url ?? item.prUrl });
       cleanup(ledger, item, run, ports, emit);
     } else if (item.outcome === 'dropped') ledger.save(item, { status: 'dropped' });
-    else ledger.save(item, { status: 'skipped', reason: `carried over at ${item.step}: ${run.stop}` });
-    ledger.event(item.id, 'finalize job', { status: item.status, reason: item.reason });
+    else ledger.save(item, { status: 'skipped', disposition: 'carried over', reason: `carried over at ${item.step}: ${run.stop}` });
+    ledger.event(item.id, 'finalize job', { status: item.status, disposition: item.disposition, reason: item.reason });
   }
 }
 

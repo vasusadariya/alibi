@@ -53,6 +53,9 @@ export class Sonar {
     if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
     return response.json();
   }
+  async health(): Promise<boolean> {
+    return z.object({ valid: z.boolean() }).parse(await this.api('/api/authentication/validate', {}, 10_000)).valid;
+  }
   private async completed(id: string, pr?: PR): Promise<string> {
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
@@ -90,8 +93,9 @@ export class Sonar {
       if (cleanHead(root) !== sha) throw new Error('Checkout changed during scan');
       const output = `${result.stdout}\n${result.stderr}`;
       const statuses = [...output.matchAll(/QUALITY GATE STATUS:\s*(PASSED|FAILED|NOT COMPUTED)\b/g)].map(match => match[1]);
-      const scanner: ScannerGate = statuses.length && statuses.every(status => status === 'PASSED') && result.code === 0 ? 'passed'
-        : statuses.length && statuses.every(status => status === 'FAILED') && result.code !== null && result.code !== 0 ? 'failed' : 'unknown';
+      let scanner: ScannerGate = 'unknown';
+      if (statuses.length && statuses.every(status => status === 'PASSED') && result.code === 0) scanner = 'passed';
+      else if (statuses.length && statuses.every(status => status === 'FAILED') && result.code !== null && result.code !== 0) scanner = 'failed';
       return { analysisId, scanner };
     } finally { rmSync(work, { recursive: true, force: true }); }
   }

@@ -9,6 +9,7 @@ import { NightControl, realClock } from './night-control.ts';
 import { NightLoop } from './night-loop.ts';
 import { runtime } from './runtime.ts';
 import { Halt, NightStop } from './service.ts';
+import { checkTirionLock } from './tirion-guard.ts';
 
 async function worker(date: string, owner: number): Promise<void> {
   const home = fileURLToPath(new URL('..', import.meta.url));
@@ -32,16 +33,18 @@ async function worker(date: string, owner: number): Promise<void> {
       if (!ownsRunLock(lock, owner)) throw new Error('Night supervisor lock was lost; leaving the job resumable');
       return stopping || present(join(folder, 'STOP'));
     });
-    const ports = runtime(config, ledger, folder, date, (event, data) => {
-      control.save();
-      emit(event, data);
-    }, {
-      run: state, owner, retry: control.retry, seconds: control.editSeconds,
-    });
-    // A detached test from a dead worker still owns the database lock.
-    const check = () => checkTestLock(join(folder, 'test.lock'));
     try {
-      await control.retry('wait for previous test process', check);
+      // Omega's detached group can outlive the old worker. Do not even construct
+      // the runtime (which inspects the worktree) while that group can still write.
+      checkTirionLock(folder);
+      // A detached test from a dead worker still owns the database lock.
+      await control.retry('wait for previous test process', () => checkTestLock(join(folder, 'test.lock')));
+      const ports = runtime(config, ledger, folder, date, (event, data) => {
+        control.save();
+        emit(event, data);
+      }, {
+        run: state, owner, retry: control.retry, seconds: control.editSeconds,
+      });
       state.stop = await new NightLoop(control, { ...ports, ask: omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL) }).work();
     } catch (error) {
       if (!(error instanceof NightStop || error instanceof Halt)) throw error;
@@ -61,7 +64,9 @@ async function worker(date: string, owner: number): Promise<void> {
   }
 }
 
-worker(process.argv[2], Number(process.argv[3])).catch(error => {
+try {
+  await worker(process.argv[2], Number(process.argv[3]));
+} catch (error) {
   console.error(redactEnv(message(error)));
   process.exitCode = 1;
-});
+}

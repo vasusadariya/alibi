@@ -127,7 +127,7 @@ function functionSlot(node: Fn, file: ts.SourceFile): string {
   if (name !== '<anonymous>') return `${node.kind}:${name}`;
   const parent = node.parent;
   return ts.isCallExpression(parent)
-    ? `callback:${parent.expression.getText(file).replace(/\s+/g, '')}:${parent.arguments.findIndex(arg => arg === node)}`
+    ? `callback:${parent.expression.getText(file).replace(/\s+/g, '')}:${parent.arguments.indexOf(node as ts.Expression)}`
     : `anonymous:${parent.kind}`;
 }
 
@@ -163,7 +163,8 @@ export function refactoredMutants(plan: Plan, original: string, updated: string)
   if (originalFn) {
     const key = indexKey(old, originalFn);
     const relocated = [...current.values()].filter(node => node.getText(after) === originalFn.getText(before));
-    originalMatch = relocated.length === 1 ? relocated[0] : key !== undefined ? current.get(key) : undefined;
+    if (relocated.length === 1) originalMatch = relocated[0];
+    else if (key !== undefined) originalMatch = current.get(key);
   }
   return [...current].flatMap(([key, node]) => {
     const previous = old.get(key);
@@ -190,6 +191,6 @@ export async function mutationCheck(root: string, plan: Plan, run: () => Promise
     }
   } finally { writeFileSync(file, source); }
   const caught = count - survivors.length;
-  return { name: 'mutants', ok: caught * 5 >= count * 4,
-    detail: `${caught} of ${count} caught${survivors.length ? `; survived: ${survivors.join(', ')}` : ''}` };
+  const survived = survivors.length ? `; survived: ${survivors.join(', ')}` : '';
+  return { name: 'mutants', ok: caught * 5 >= count * 4, detail: `${caught} of ${count} caught${survived}` };
 }

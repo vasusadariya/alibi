@@ -1,6 +1,4 @@
-import type { Check, Plan } from './model.ts';
-import { witnessPath } from './model.ts';
-import { hash } from './model.ts';
+import { hash, witnessPath, type Check, type Plan } from './model.ts';
 import { readFileSync } from 'node:fs';
 import { mutationCheck, sourcePath } from './mutate.ts';
 import { guard, inspectDiff } from './guard.ts';

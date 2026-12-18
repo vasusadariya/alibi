@@ -7,8 +7,8 @@ export type Review = { title: string; body: string };
 
 export function prReview(project: string, branch: string, item: Item, plan: Plan, clean: Clean): Review {
   const plain = (value: string) => evidence(value, clean);
-  const literal = (value: string) => plain(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/([\\`*_{}\[\]@])/g, '\\$1');
+  const literal = (value: string) => plain(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replace(/[\\`*_{}[\]@]/g, String.raw`\$&`);
   const link = (key: string) => {
     const issue = new URL('https://sonarcloud.io/project/issues');
     issue.search = new URLSearchParams({ id: project, branch, issues: key, open: key }).toString();
@@ -19,6 +19,7 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
   const [preserve, legacyMessage] = plan.preserve.split(' SonarQube finding: ');
   const witness = item.witnessChecks?.find(check => check.name === 'mutants');
   const checks = [...item.witnessChecks ?? [], ...item.fixChecks ?? []];
+  const gateStatus = item.gateResult?.ok ? 'OK' : 'ERROR';
   return {
     title: plain(`${plan.rule}: ${plan.functionName}`).replace(/\s+/g, ' ').slice(0, 240),
     body: [
@@ -31,7 +32,7 @@ export function prReview(project: string, branch: string, item: Item, plan: Plan
       '**Checks run**', ...checks.map(check => `- ${literal(check.name)}: ${check.ok ? 'passed' : 'failed'} — ${literal(check.detail)}`),
       '', ...(plan.findings?.map(issue => `- ${link(issue.key)}: ${literal(plan.file)}:${issue.line} — ${literal(issue.message)}`)
         ?? [link(plan.issueKey)]),
-      analysis ? `[Exact SonarQube analysis gate](${analysis.href}): **${item.gateResult?.ok ? 'OK' : 'ERROR'}**` : 'Exact SonarQube analysis pending.',
+      analysis ? `[Exact SonarQube analysis gate](${analysis.href}): **${gateStatus}**` : 'Exact SonarQube analysis pending.',
       item.gateResult?.ok === false ? literal(item.gateResult.detail) : '',
     ].join('\n'),
   };

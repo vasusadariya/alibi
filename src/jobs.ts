@@ -8,8 +8,9 @@ export type Job = { id: string; findings: Issue[]; info: Inspection; plan?: Plan
 export function describe(root: string, issue: Issue): Inspection {
   try { return inspect(root, issue); }
   catch (error) {
-    const reason = error instanceof UnsafeSourcePath ? error.message
-      : (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'Source file not found' : undefined;
+    let reason: string | undefined;
+    if (error instanceof UnsafeSourcePath) reason = error.message;
+    else if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') reason = 'Source file not found';
     if (reason) return { name: '—', mutants: [], reason, source: '' };
     throw error;
   }

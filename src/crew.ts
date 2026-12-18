@@ -40,12 +40,37 @@ export function omegaCrew(path: string, model: string | undefined, provider?: Mo
 const planAnswer = z.array(z.object({ itemId: z.string(), risk: z.enum(['low', 'medium', 'high']),
   preserve: z.string().trim().min(1).max(500) }).strict());
 export type Advice = z.infer<typeof planAnswer>[number];
+const verifierAnswer = z.object({ advice: z.string().trim().min(1).max(450) }).strict();
+
+class InvalidAnswer extends Error {}
+
+function parseAnswer<T>(text: string, schema: z.ZodType<T>): T {
+  const trimmed = text.trim();
+  const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+  let json: unknown;
+  try { json = JSON.parse(fence?.[1] ?? trimmed); }
+  catch { throw new InvalidAnswer('Invalid JSON'); }
+  const answer = schema.safeParse(json);
+  // Parser messages and schema issue paths can echo arbitrary model output.
+  if (!answer.success) {
+    const codes = [...new Set(answer.error.issues.map(issue => issue.code))];
+    throw new InvalidAnswer(`Invalid answer schema (${codes.join(', ')})`);
+  }
+  return answer.data;
+}
+
+function answerPreview(text: string, clean: Clean): string {
+  const safe = clean(text)
+    .replace(/("(?:password|secret|api[_-]?key|(?:access[_-]?)?token)"\s*:\s*)"(?:\\.|[^"\\\r\n])*"/gi, '$1"[redacted]"')
+    .replace(/"(?:file:\/\/)?(?:\/(?!\/)|[a-z]:[\\/])[^"\r\n]*"/gi, '"[local path]"');
+  return evidence(safe, value => value).slice(0, 300);
+}
 
 export function validatePlan(text: string, ids: string[]): Advice[] {
-  const answer = planAnswer.parse(JSON.parse(text));
+  const answer = parseAnswer(text, planAnswer);
   const expected = new Set(ids);
-  for (const { itemId } of answer) if (!expected.delete(itemId)) throw new Error('Unknown or duplicate job');
-  if (expected.size) throw new Error('Missing job');
+  for (const { itemId } of answer) if (!expected.delete(itemId)) throw new InvalidAnswer('Unknown or duplicate job');
+  if (expected.size) throw new InvalidAnswer('Missing job');
   return answer;
 }
 
@@ -56,13 +81,18 @@ export async function orderJobs(jobs: Job[], ask: Ask, thread: string, clean: Cl
     (_key, value: unknown) => typeof value === 'string' ? clean(value) : value);
   for (let attempt = 1; attempt <= 2; attempt++) {
     event('agent step-start', { agent: 'planner', attempt, jobs: ids });
+    let text: string | undefined;
     try {
-      const plan = validatePlan(await ask('planner', `${thread}:${attempt}`, input), ids);
+      text = await ask('planner', `${thread}:${attempt}`, input);
+      const plan = validatePlan(text, ids);
       event('handoff', { agent: 'planner', plan });
       event('agent step-end', { agent: 'planner', attempt });
       return plan;
-    } catch {
-      event('agent step-error', { agent: 'planner', attempt, detail: 'Model failed or returned an invalid plan' });
+    } catch (error) {
+      const failure = text !== undefined && error instanceof InvalidAnswer
+        ? { detail: error.message, preview: answerPreview(text, clean) }
+        : { detail: 'Model failed' };
+      event('agent step-error', { agent: 'planner', attempt, ...failure });
     }
   }
   const plan = [...jobs].sort((a, b) => a.id.localeCompare(b.id)).map(job => ({ itemId: job.id, risk: 'medium' as const,
@@ -73,15 +103,19 @@ export async function orderJobs(jobs: Job[], ask: Ask, thread: string, clean: Cl
 
 export async function explainRejection(verdict: Verdict, ask: Ask, thread: string, clean: Clean, event: Event): Promise<string | undefined> {
   event('agent step-start', { agent: 'verifier', stage: verdict.stage });
+  let text: string | undefined;
   try {
-    const text = await ask('verifier', thread, JSON.stringify({ stage: verdict.stage, evidence: clean(verdict.explanation) }));
-    const { advice } = z.object({ advice: z.string().trim().min(1).max(450) }).strict().parse(JSON.parse(text));
+    text = await ask('verifier', thread, JSON.stringify({ stage: verdict.stage, evidence: clean(verdict.explanation) }));
+    const { advice } = parseAnswer(text, verifierAnswer);
     const safe = evidence(advice, clean);
     event('handoff', { agent: 'verifier', advice: safe, evidence: verdict.explanation });
     event('agent step-end', { agent: 'verifier', stage: verdict.stage });
     return safe;
-  } catch {
-    event('verifier fallback', { agent: 'verifier', detail: 'Model advice unavailable; using evidence only', evidence: verdict.explanation });
+  } catch (error) {
+    const failure = text !== undefined && error instanceof InvalidAnswer
+      ? { detail: `${error.message}; using evidence only`, preview: answerPreview(text, clean) }
+      : { detail: 'Model advice unavailable; using evidence only' };
+    event('verifier fallback', { agent: 'verifier', evidence: verdict.explanation, ...failure });
     return undefined;
   }
 }

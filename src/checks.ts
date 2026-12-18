@@ -43,7 +43,9 @@ export class Checks {
     if (result.code === 0 && lcov && !/^SF:.+/m.test(readFileSync(lcov, 'utf8'))) throw new Error('Tests did not produce LCOV source records');
     const failed = result.code !== 0;
     const detail = failed ? evidence(testFailure(result), this.clean, root) : 'Tests passed';
-    return { name: lcov ? 'coverage tests' : witness ? 'witness tests' : 'full tests', ok: !failed, detail, caught: failed };
+    let name = witness ? 'witness tests' : 'full tests';
+    if (lcov) name = 'coverage tests';
+    return { name, ok: !failed, detail, caught: failed };
   }
   typecheck(root: string): Check {
     radarScripts.parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));

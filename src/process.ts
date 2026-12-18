@@ -12,7 +12,10 @@ export function command(file: string, args: string[], cwd: string, env = childEn
 }
 
 export function checked(result: Result, label: string): string {
-  if (result.code !== 0) throw new Error(`${label} ${result.timedOut ? 'timed out' : `failed (exit ${result.code})`}: ${result.stderr.trim().slice(-1600)}`);
+  if (result.code !== 0) {
+    const failure = result.timedOut ? 'timed out' : `failed (exit ${result.code})`;
+    throw new Error(`${label} ${failure}: ${result.stderr.trim().slice(-1600)}`);
+  }
   return result.stdout.trimEnd();
 }
 

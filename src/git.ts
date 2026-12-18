@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, writeFil
 import { join } from 'node:path';
 import { checkEnvFiles, present } from './config.ts';
 import type { Config } from './config.ts';
-import { hash, shaSchema } from './model.ts';
+import { hash, runIdPattern, shaSchema } from './model.ts';
 import { checked, command } from './process.ts';
 
 export function git(root: string, ...args: string[]): string {
@@ -19,7 +19,8 @@ function refs(root: string, ref: string, execute = git): string | undefined {
   return result ? shaSchema.parse(result.split('\t')[0]) : undefined;
 }
 
-const jobRef = /^alibi\/\d{4}-\d{2}-\d{2}-[0-9a-f]{16}$/;
+const jobRef = new RegExp(`^alibi/${runIdPattern.source}-[0-9a-f]{16}$`);
+const nightRef = new RegExp(`^branch-night-${runIdPattern.source}$`);
 
 export function deleteJobBranch(root: string, branch: string, expected: string, execute = git): boolean {
   if (!jobRef.test(branch)) throw new Error('Unsafe deletion ref');
@@ -34,7 +35,7 @@ export function deleteJobBranch(root: string, branch: string, expected: string, 
 
 export function push(root: string, sha: string, branch: string, execute = git): void {
   shaSchema.parse(sha);
-  if (!/^branch-night-\d{4}-\d{2}-\d{2}$/.test(branch) && !jobRef.test(branch)) throw new Error('Unsafe push ref');
+  if (!nightRef.test(branch) && !jobRef.test(branch)) throw new Error('Unsafe push ref');
   const ref = `refs/heads/${branch}`;
   if (refs(root, ref, execute) !== sha) execute(root, 'push', 'origin', `${sha}:${ref}`);
 }

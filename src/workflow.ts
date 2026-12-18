@@ -49,6 +49,7 @@ async function runItem(store: SqliteWorkflowRunStore, journal: SqliteOmegaDurabl
     if (!terminal(machine.item.status)) {
       if (interrupted) throw interrupted;
       const error = Object.values(run.steps).find(step => step.error)?.error;
-      throw new Error(`Item interrupted (${run.status}); rerun the same item to resume${error ? `: ${error}` : ''}`);
+      const detail = error ? `: ${error}` : '';
+      throw new Error(`Item interrupted (${run.status}); rerun the same item to resume${detail}`);
     }
 }

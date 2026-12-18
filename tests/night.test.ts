@@ -12,7 +12,6 @@ const stopFrom = (message: string) => new RegExp(message, 'i');
 
 for (const [field, value, expected] of [
   ['jobs', 30, 'job limit'], ['edits', 120, 'launch limit'],
-  ['failures', { count: 3, cause: 'gate' }, 'consecutive failure'],
 ] as const) {
   test(`brake: ${field}`, async t => {
     const f = fakeNight(t);

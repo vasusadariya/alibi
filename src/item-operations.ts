@@ -13,6 +13,9 @@ import { Verification, witnessHash } from './verification.ts';
 import { prReview } from './pr-review.ts';
 
 export interface Ops {
+  githubHealth?(): boolean;
+  sonarHealth?(): Promise<boolean>;
+  tirionHealth?(plan: Plan): Promise<boolean>;
   prepare(item: Item, plan: Plan): void;
   existing(item: Item, plan: Plan): Promise<Check[]>;
   edit(stage: 'pin' | 'fix', item: Item, plan: Plan): Promise<Edit>;
@@ -54,6 +57,12 @@ export function operations(deps: {
     return root;
   };
   return {
+    githubHealth: () => github.health(),
+    sonarHealth: () => sonar.health(),
+    async tirionHealth(plan) {
+      const probe = await tirion(path(plan), 'Reply only ALIBI_OK. Do not use tools, read files, or make changes.', 30, true);
+      return probe.code === 0 && probe.receipt?.outcome.status === 'completed';
+    },
     prepare: (item, plan) => { trees.open(name(plan), item.base!, branch(plan)); },
     existing: (item, plan) => verifier.prove(trees.open(name(plan), item.base!, branch(plan)), item.base!, plan),
     edit: (stage, item, plan) => {

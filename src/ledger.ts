@@ -13,7 +13,7 @@ export type Item = {
   fixBase?: string; fixBaseBlob?: string; fixBlob?: string; fixSha?: string; pr?: number; gatedSha?: string; analysisId?: string;
   date?: string; issueKeys?: string[]; closures?: Record<string, boolean>;
   issueClosed?: boolean; branchRefreshed?: boolean; mergeStarted?: boolean;
-  branchDeleted?: boolean; prUrl?: string; advice?: string; failureCause?: string;
+  branchDeleted?: boolean; prUrl?: string; advice?: string; failureCause?: string; disposition?: 'blocked' | 'carried over';
   witnessChecks?: Check[]; fixChecks?: Check[]; gateResult?: Gate;
 };
 type Night = { date: string; baseline?: string; scanned?: string };
@@ -80,7 +80,7 @@ export class Ledger {
     return this.lookup<Run>('SELECT data FROM night_run WHERE date = ?', date);
   }
   unfinished(): Run | undefined {
-    const row = this.db.prepare(`SELECT data FROM night_run WHERE json_extract(data, '$.finalized') IS NOT 1 ORDER BY date LIMIT 1`).get();
+    const row = this.db.prepare(`SELECT data FROM night_run WHERE json_extract(data, '$.finalized') IS NOT 1 ORDER BY json_extract(data, '$.start'), date LIMIT 1`).get();
     return row && JSON.parse(String(row.data)) as Run;
   }
   saveRun(run: Run): Run {

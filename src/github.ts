@@ -75,6 +75,10 @@ export class GitHub {
       this.api('POST', 'labels', 'name=alibi-rejected', 'color=b60205', 'description=Alibi verification rejected this draft');
     }
   }
+  health(): boolean {
+    const raw = this.execute(['api', '--hostname', 'github.com', `repos/${this.repo}`], 'GitHub health');
+    return z.object({ full_name: z.string() }).parse(JSON.parse(raw)).full_name.toLowerCase() === this.repo.toLowerCase();
+  }
   nightDraft(branch: string, review: Review): string | undefined {
     const existing = this.find(branch, 'main');
     if (existing) {

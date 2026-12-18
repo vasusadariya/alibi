@@ -42,18 +42,17 @@ test('Tirion classifies sign-in, provider and usage failures even with a partial
   assert.equal(parseEdit(null, '', '', 'timed_out').timedOut, true);
 });
 
-test('the Tirion per-launch timeout brakes, not rejects, and the launch limit prevents another invocation', async t => {
+test('the Tirion timeout spends a rework, and the launch limit still prevents another invocation', async t => {
   const f = fakeNight(t);
   const machine = fakeItem(t);
   const control = f.control(f.run);
   machine.ops.edit = async () => parseEdit(null, '', '', 'timed_out');
-  await assert.rejects(machine.run({ retry: control.retry, launch: control.launch }), /time limit/);
-  assert.equal(machine.saved().reworks, 0);
-  assert.equal(f.run.edits, 1);
-  f.run.edits = nightLimits.edits;
-  machine.ops.edit = async () => assert.fail('120 launches already spent');
+  f.run.edits = nightLimits.edits - 1;
   await assert.rejects(machine.run({ retry: control.retry, launch: control.launch }), /launch limit/);
-  assert.equal(machine.saved().reworks, 0);
+  assert.equal(machine.saved().reworks, 1);
+  assert.equal(machine.saved().reason, 'Tirion attempt timed out');
+  assert.equal(f.run.edits, nightLimits.edits);
+  assert.equal(f.run.retries, 0);
 });
 
 test('an outage preserves the same operation, then recovers, or waits to the deadline', async t => {
@@ -124,18 +123,15 @@ test('a later night closes an expired older job, writes its report, and starts f
   assert.ok(f.ledger.run(tomorrow)?.finalized);
 });
 
-test('three consecutive code failures trigger the brake; replay does not count a failure twice', async t => {
+test('attempts do not count toward the dropped-job streak', async t => {
   const f = fakeNight(t);
   const machine = fakeItem(t);
   const control = f.control(f.run);
   machine.ops.validate = () => ({ name: 'Tirion diff', ok: false, detail: 'No expected diff' });
-  await assert.rejects(machine.run({ boundary: control.boundary, rejected: control.rejected }), /Consecutive failure limit/);
+  await machine.run({ boundary: control.boundary });
   assert.equal(machine.saved().reworks, 2);
-  assert.equal(machine.saved().outcome, 'dropped');
-  assert.equal(f.run.failures?.count, 3);
-  const key = f.run.failures?.last!;
-  control.rejected(f.run.failures?.cause!, key);
-  assert.equal(f.run.failures?.count, 3);
+  assert.equal(machine.saved().status, 'dropped');
+  assert.equal(f.run.failures, undefined);
 });
 
 test('a legacy finding on the original day is preserved, never handed to the planner or fixer', async t => {

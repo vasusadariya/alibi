@@ -4,7 +4,8 @@ import { evidence } from './evidence.ts';
 import type { Ledger, Phase, Run } from './ledger.ts';
 import { message } from './log.ts';
 import type { Emit } from './log.ts';
-import { Halt, NightStop, outageMinutes } from './service.ts';
+import type { Health } from './service.ts';
+import { Halt, healthy, JobStopped, NightStop, outageMinutes } from './service.ts';
 
 export type Clock = { now(): number; sleep(ms: number): Promise<unknown> };
 export const realClock: Clock = { now: Date.now, sleep: delay };
@@ -39,7 +40,6 @@ export function switchPhase(run: Run, phase: Phase, now: number): void {
 
 export function brake(run: Run, now: number, stop: boolean): void {
   if (stop) throw new NightStop('.alibi/STOP is present');
-  if ((run.failures?.count ?? 0) >= nightLimits.failures) throw new NightStop(`Consecutive failure limit: ${run.failures?.cause}`);
   if (run.active) {
     if (now >= run.deadline + nightLimits.graceMs) throw new NightStop('Active job grace period ended');
     return;
@@ -62,13 +62,13 @@ export class NightControl {
     this.state.heartbeat = this.clock.now();
     this.ledger.saveRun(this.state);
   }
-  rejected = (cause: string, key: string): void => {
+  dropped(cause: string, key: string): void {
     const last = this.state.failures;
     if (last?.last === key) return;
     this.state.failures = { cause, count: last?.cause === cause ? last.count + 1 : 1, last: key };
     this.save();
-    this.record('code failure', { cause, count: this.state.failures.count });
-  };
+    this.record('job failure', { cause, count: this.state.failures.count });
+  }
   record(event: string, data: Record<string, unknown> = {}): void {
     this.save();
     this.ledger.event(this.state.active ?? null, event, data);
@@ -121,7 +121,7 @@ export class NightControl {
     this.record('outage wait', { detail, minutes, until });
     return this.state.outage;
   }
-  retry = async <T>(name: string, action: () => T | Promise<T>): Promise<T> => {
+  retry = async <T>(name: string, action: () => T | Promise<T>, health?: Health): Promise<T> => {
     let saved = this.state.outage;
     // Resume the not-yet-serviced wait before replaying a step that contains several effects.
     if (saved && this.state.phase === 'outage') await this.waitOutage(saved);
@@ -136,8 +136,14 @@ export class NightControl {
         }
         return result;
       } catch (error) {
-        if (error instanceof Halt || error instanceof NightStop) throw error;
-        saved = this.scheduleOutage(name, error, saved?.name === name ? saved.attempt + 1 : 0);
+        if (error instanceof Halt || error instanceof NightStop || error instanceof JobStopped) throw error;
+        const attempt = saved?.name === name ? saved.attempt + 1 : 0;
+        if (attempt >= 3 && health && this.state.active && await healthy(health)) {
+          this.state.outage = undefined;
+          this.save();
+          throw new JobStopped(evidence(`${name}: ${message(error)}`, this.ledger.clean), 'blocked');
+        }
+        saved = this.scheduleOutage(name, error, attempt);
         await this.waitOutage(saved);
       }
     }

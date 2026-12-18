@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { present, readConfig, redactEnv } from './config.ts';
+import { readConfig, redactEnv } from './config.ts';
 import type { Config } from './config.ts';
 import { deleteJobBranch } from './git.ts';
 import { GitHub } from './github.ts';
@@ -20,6 +20,7 @@ import type { NightOptions } from './night-control.ts';
 import { finishNight } from './report.ts';
 import { runtime } from './runtime.ts';
 import { launchWorker, supervise } from './supervisor.ts';
+import { checkTirionLock } from './tirion-guard.ts';
 
 function list(jobs: Job[], clean: Clean): void {
   console.table(jobs.map(({ id, findings, info }) => ({ job: id, issues: clean(findings.map(issue => issue.key).join(', ')),
@@ -62,7 +63,10 @@ async function main(argv: string[], clean: Clean): Promise<void> {
   try {
     const unlockCrew = options ? undefined : claimLock(ledgerPath, join(folder, 'crew.lock'));
     try {
-      if (!options) checkTestLock(join(folder, 'test.lock'));
+      if (!options) {
+        checkTirionLock(folder);
+        checkTestLock(join(folder, 'test.lock'));
+      }
       const ledger = new Ledger(ledgerPath, clean);
       try {
         ledger.bind(config.target, config.project, config.database);
@@ -115,7 +119,7 @@ async function overnight(config: Config, ledger: Ledger, folder: string, options
   const stopping = () => controller.signal.aborted;
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  const awake = process.platform === 'darwin' ? spawn('caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }) : undefined;
+  const awake = process.platform === 'darwin' ? spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }) : undefined;
   awake?.on('error', () => console.error('Could not start caffeinate; keep this machine awake during the run'));
   const file = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './night-worker.ts' : './night-worker.js', import.meta.url));
   const emit = (date: string) => createLog(config.home, date, ledger.clean);
@@ -146,7 +150,8 @@ async function waitForCrew(folder: string, stopping: () => boolean): Promise<voi
   }
 }
 
-main(process.argv.slice(2), redactEnv).catch(error => {
+try { await main(process.argv.slice(2), redactEnv); }
+catch (error) {
   console.error(redactEnv(message(error)));
   process.exitCode = 1;
-});
+}

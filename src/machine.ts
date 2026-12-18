@@ -3,17 +3,15 @@ import { Ledger } from './ledger.ts';
 import type { Item, Step } from './ledger.ts';
 import { message } from './log.ts';
 import type { Emit } from './log.ts';
-import { itemBranch, planSchema, terminal, verdictSchema } from './model.ts';
-import type { Check, Plan, PR } from './model.ts';
+import { itemBranch, planSchema, terminal, verdictSchema, type Check, type Plan, type PR, type Verdict } from './model.ts';
 import { evidence } from './evidence.ts';
-import { Halt, NightStop, Outage, retryService } from './service.ts';
-import type { Pause, Retry } from './service.ts';
+import { Halt, healthy, JobStopped, NightStop, Outage, retryService } from './service.ts';
+import type { Health, Pause, Retry } from './service.ts';
 import { issueKeys } from './jobs.ts';
-import { tirionOutage } from './tirion.ts';
-import type { Verdict } from './model.ts';
+import { permissionRefused, tirionOutage, type Edit } from './tirion.ts';
 
 export type MachineControls = { retry?: Retry; boundary?: () => void; launch?: () => void;
-  explain?: (verdict: Verdict) => Promise<string | undefined>; rejected?: (cause: string, key: string) => void };
+  explain?: (verdict: Verdict) => Promise<string | undefined> };
 
 export const maxReworks = 2;
 const edited = (ok: boolean, detail: string): Check => ({ name: 'Tirion edit', ok, detail });
@@ -32,9 +30,9 @@ export class Machine {
     this.ledger = ledger; this.ops = ops; this.item = item;
     this.plan = planSchema.parse(item.plan); this.night = night; this.emit = emit; this.pause = pause; this.controls = controls;
   }
-  service<T>(name: string, action: () => T | Promise<T>): Promise<T> {
+  service<T>(name: string, action: () => T | Promise<T>, health: Health | undefined = this.ops.githubHealth): Promise<T> {
     const effect = () => this.effect(name, action);
-    if (this.controls.retry) return this.controls.retry(name, effect);
+    if (this.controls.retry) return this.controls.retry(name, effect, health);
     return retryService(name, effect,
       detail => this.record('service retry', { detail: evidence(detail, this.ledger.clean) }), this.pause);
   }
@@ -52,7 +50,7 @@ export class Machine {
     } catch (error) {
       const detail = evidence(message(error), this.ledger.clean);
       this.ledger.event(this.item.id, 'effect result', { name, ok: false, detail });
-      if (error instanceof NightStop || error instanceof Outage || error instanceof Halt) throw error;
+      if (error instanceof NightStop || error instanceof Outage || error instanceof Halt || error instanceof JobStopped) throw error;
       throw new Error(detail);
     }
   }
@@ -65,9 +63,14 @@ export class Machine {
       await this[step]();
       this.record('step-end', { step, attempt, ms: Date.now() - start });
     } catch (error) {
+      if (error instanceof JobStopped) await this.cleanupStoppedJob();
       this.record('step-error', { step, attempt, detail: message(error), ms: Date.now() - start });
       throw error;
     }
+  }
+  private async cleanupStoppedJob(): Promise<void> {
+    try { await this.effect('remove stopped job worktrees', () => this.ops.close(this.plan)); }
+    catch (error) { this.record('worktree cleanup unavailable', { detail: message(error) }); }
   }
   async verdict(stage: 'witness' | 'fix' | 'gate', checks: Check[]): Promise<boolean> {
     const failed = checks.filter(check => !check.ok);
@@ -76,8 +79,7 @@ export class Machine {
     this.record('handoff', { verdict });
     if (verdict.ok) return true;
     const advice = await this.controls.explain?.(verdict);
-    const cause = `${stage}: ${failed.map(check => check.name).join(', ')}`;
-    this.controls.rejected?.(cause, `${this.item.id}:${stage}:${this.item.reworks}`);
+    const cause = `${stage}: ${failed.map(check => check.name === 'Tirion edit' ? check.detail : check.name).join(', ')}`;
     if (this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
     else {
       this.save({ step: stage === 'witness' ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
@@ -97,17 +99,27 @@ export class Machine {
       this.controls.launch?.();
       const result = await this.effect('Tirion edit', () => this.ops.edit(stage, this.item, this.plan));
       this.record('Tirion result', { stage, ...result });
-      const outage = tirionOutage(result);
-      // Provider-side timeouts are outages, not the local launch time limit.
-      if (result.timedOut && !result.classification) throw new NightStop('Tirion run time limit reached');
-      if (outage) throw new Outage(outage);
+      await this.checkEditService(result, stage);
       return result;
     };
     const result = this.controls.retry ? await this.controls.retry('Tirion edit', attempt) : await this.retryEdit(attempt);
+    if (result.timedOut) return edited(false, 'Tirion attempt timed out');
+    if (permissionRefused(result)) return edited(false, 'Tirion permission refused');
+    if (result.code !== 0) return edited(false, `Tirion failed (exit ${result.code ?? 'unknown'}); health check passed`);
     const diff = this.ops.validate(stage, this.item, this.plan);
     if (!diff.ok) return diff;
     return result.receipt?.exit_code === 0 && result.receipt.outcome.status === 'completed'
       ? diff : edited(false, 'Tirion did not return a valid completed result');
+  }
+  private async checkEditService(result: Edit, stage: 'pin' | 'fix'): Promise<void> {
+    if (result.timedOut || permissionRefused(result)) return;
+    const outage = tirionOutage(result);
+    if (outage) throw new Outage(outage);
+    if (result.code === 0) return;
+    this.controls.launch?.();
+    const ok = await healthy(() => this.ops.tirionHealth?.(this.plan) ?? false);
+    this.record('Tirion health', { stage, ok });
+    if (!ok) throw new Outage('Tirion health check failed after an unsuccessful exit');
   }
   private async retryEdit<T>(attempt: () => Promise<T>): Promise<T> {
     let first = await attempt().catch(error => {
@@ -154,7 +166,7 @@ export class Machine {
   }
   validatePR(pr: PR): void {
     if (pr.isCrossRepository || pr.baseRefName !== this.night || pr.headRefName !== itemBranch(this.plan, this.item.date) ||
-        (this.item.pr !== undefined && pr.number !== this.item.pr)) throw new Error('Unexpected PR identity');
+        (this.item.pr !== undefined && pr.number !== this.item.pr)) throw new JobStopped('PR moved: unexpected head or base identity');
   }
   private readPR(number: number): PR {
     const pr = this.ops.pr(number);
@@ -164,7 +176,7 @@ export class Machine {
   private async requireOpenHead(pr: PR, sha: string): Promise<void> {
     if (pr.state === 'OPEN' && pr.headRefOid === sha) return;
     if (pr.state === 'OPEN' && !pr.isDraft) await this.service('restore draft after head move', () => this.ops.draft(pr));
-    throw new Halt('PR head moved or PR closed; stopped without merging or spending a rework');
+    throw new JobStopped('PR head moved or PR closed; dropped without merging or spending a rework');
   }
   async gate(): Promise<void> {
     const { item, plan, ops } = this;
@@ -181,13 +193,13 @@ export class Machine {
     const number = item.pr!;
     const pr = await this.service('read PR for gate', () => this.readPR(number));
     await this.requireOpenHead(pr, sha);
-    if (!pr.isDraft) throw new Error('Expected a draft PR for the gate');
+    if (!pr.isDraft) throw new JobStopped('PR is no longer a draft');
     if (!item.gateResult) {
       const result = await this.service('scan exact PR commit', async () => {
         const verdict = await ops.gate(item, plan, pr);
         if (verdict.sha !== sha || !verdict.analysisId) throw new Error('Gate response did not match the fix commit');
         return verdict.ok ? verdict : { ...verdict, detail: evidence(verdict.detail, this.ledger.clean) };
-      });
+      }, () => ops.sonarHealth?.() ?? false);
       this.save({ gateResult: result });
       this.record('gate result', result);
     }
@@ -216,7 +228,7 @@ export class Machine {
     const current = await this.service('squash merge exact SHA', () => this.tryMerge(pr, gatedSha));
     if (current.state !== 'MERGED') await this.requireOpenHead(current, gatedSha);
     if (current.state !== 'MERGED' || current.headRefOid !== gatedSha || !this.item.mergeStarted) {
-      throw new Error('GitHub has not confirmed an Alibi merge of the exact commit');
+      throw new JobStopped('PR was merged externally or its merged head differs from the verified commit');
     }
     this.save({ outcome: 'merged', step: 'close', prUrl: current.url });
     this.record('merged on GitHub', { pr, sha: gatedSha, url: current.url });
