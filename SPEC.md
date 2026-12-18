@@ -1,0 +1,179 @@
+# Alibi: build spec
+
+**Every fix needs an alibi.** Alibi is a crew of agents that pays down SonarQube issues overnight. Before a fix can merge, the crew must prove two things: SonarQube's quality gate passes, and the code still does what it did before.
+
+This file is the source of truth. Tirion writes the code from it. If something here turns out to be wrong, change this file first, then the code.
+
+## 1. Rules that never bend
+
+1. Every change to a target repo, tests included, is written by Tirion. Alibi's own code never edits target source, except for temporary mutants in a throwaway worktree that are never committed.
+2. Nothing merges unless SonarQube's quality gate returns `OK` for that exact commit. An error, a timeout or "not computed" counts as a fail.
+3. Pass or fail is decided by code, never by a model. Models plan, explain and write the report.
+4. The crew never pushes to or merges into `main`. It merges into a night branch. A person merges that in the morning.
+5. Run logs are append-only and are never edited.
+6. Tests run only against a local database. Refuse to start if the database host is not `localhost` or `127.0.0.1`, because the target's tests truncate tables. Set both `DATABASE_URL` and `DIRECT_URL` to the local database for every test and migration command. Also refuse to start if the target checkout contains `.env.local` or `.env.test`, because Radar's tests load those files by themselves.
+7. Secrets come from environment variables. They never reach Tirion, the logs or git.
+
+## 2. The crew
+
+| Agent | Runs on | Its one job | Hands over |
+|---|---|---|---|
+| Planner | Omega agent (model) | Orders tonight's issues by value and risk, and says what to preserve | `PlanItem[]` |
+| Fixer | Tirion, as an Omega subagent | Writes the witness test, then the fix | A diff |
+| Verifier | Omega tools (code), plus a model for wording | Runs every check, and explains a rejection so the Fixer can act on it | `Verdict` |
+| Reporter | Omega agent (model) | Writes the Morning Report from the ledger | `report.md` |
+
+Validate every handoff against a schema, save it in the ledger and write it to the run log. Reject a plan that names an issue that does not exist.
+
+```ts
+type PlanItem = { itemId: string; issueKey: string; rule: string; file: string; line: number;
+                  functionName: string; risk: "low" | "medium" | "high"; preserve: string };
+type Check    = { name: string; ok: boolean; detail: string };
+type Verdict  = { itemId: string; stage: "witness" | "fix" | "gate"; ok: boolean;
+                  checks: Check[]; explanation: string };
+```
+
+## 3. One item, start to finish
+
+Each item is one Omega workflow run with `threadId = itemId`.
+
+1. **prepare**: create a worktree on branch `alibi/<itemId>` from the current night branch.
+2. **pin**: Tirion writes a witness test in `tests/alibi-<itemId>.test.ts` that records current behaviour. Keep it directly in `tests/`, because Radar's test command does not look in subfolders. Skip this if existing tests already pass step 3.
+3. **prove**: the Verifier checks the witness:
+   - it passes 3 times in a row on the old code
+   - it fails when the code is broken on purpose: make up to 8 mutants inside the flagged function, need at least 3, and the tests must catch at least 80%
+4. **fix**: Tirion fixes the issue without touching the witness.
+5. **recheck**: the witness file's hash is unchanged, the full test suite and typecheck pass, the mutation check still passes, and the diff guard passes (section 4).
+6. **gate**: commit, push, open a **draft** PR into the night branch, scan it, and read the gate.
+7. **merge**: if the gate is `OK`, mark the PR ready and squash-merge it into the night branch. Otherwise leave the PR as a draft, labelled `alibi-rejected`.
+8. **close**: record the result and remove the worktree.
+
+A rejection at `prove`, `recheck` or `gate` goes back to Tirion with the Verifier's explanation, at most 2 times per item. After that the item is dropped with its reason. **A dropped item is a normal result and always appears in the report.**
+
+### Mutants
+Use the TypeScript compiler API to find the function containing the issue, then apply one change at a time: swap `===`/`!==`, `&&`/`||`, `<`/`>=`, `>`/`<=`, and negate `if` and ternary conditions. Spread the picks across the function. A test timeout counts as caught. List survivors in the log.
+
+### What to skip
+In v1, skip `.tsx` files, test files, generated files, and functions that yield fewer than 3 mutants. Record each skip with its reason.
+
+## 4. Diff guard
+
+Reject the change if any of these is true:
+- **pin** changes anything except the witness file
+- **fix** changes anything except the flagged file, or touches a witness
+- it adds `NOSONAR`, `eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `.skip` or `.only`
+- it changes `package.json`, a lockfile, CI config or SonarQube config
+- the diff is over 200 lines
+
+## 5. Calling Tirion
+
+Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. The task goes to standard input, which Tirion adds to its prompt.
+
+```
+tirion --prompt "Do the task in the piped text." --format result-json --timeout 900 --prompt-permission-mode fail-on-ask
+```
+
+- Confirm the flags with `tirion --help` before using them.
+- Save `outcome`, `session_id` and `usage` from the JSON in the ledger.
+- Exit `75` means the provider connection dropped: retry with backoff. Other non-zero exits count as a failed attempt.
+- Tell Tirion not to commit, push, or open PRs. Alibi does that.
+- Vortex is **not** available on this SonarQube organisation, so do not depend on it. The gate in section 6 replaces it.
+
+## 6. SonarQube gate
+
+- The target project uses scanner-based analysis. Automatic Analysis must be **off**, or scans fail.
+- Scan the night branch when it is created and after every merge, so each PR is compared with fresh results.
+- Scan each PR with `npx @sonar/scan`, passing `sonar.pullrequest.key`, `sonar.pullrequest.branch` and `sonar.pullrequest.base`, test coverage through `sonar.javascript.lcov.reportPaths`, and `sonar.qualitygate.wait=true`.
+- The scanned checkout must be a real git checkout whose HEAD equals the pushed PR commit.
+- Then read the gate and issues from the Web API for the report. If the scanner and the API disagree, treat it as a fail.
+- After a merge, rescan the night branch and confirm the original issue is closed. If it is not, say so in the report.
+
+The built-in "Sonar way" gate requires 80% coverage on new code once a change reaches 20 new lines. The witness test is what earns that.
+
+## 7. State and recovery
+
+Two SQLite files in `.alibi/`, which is git-ignored:
+- `omega.sqlite`: Omega's checkpoints, using `SqliteWorkflowRunStore` and `createWorkflowCheckpointer`
+- `ledger.sqlite`: our record of items, attempts, handoffs and side effects
+
+Item states: `queued → claimed → witnessed → fixed → gated → merged`, or `dropped`, or `skipped`.
+
+Facts about Omega 1.5.0, checked by killing a small test workflow:
+- Calling `runWorkflow` again with the same `threadId` resumes a killed run. Finished steps do not run again.
+- **The step that was running does run again**, so every step must be safe to repeat.
+- **Calling it on a thread that already finished starts the whole item over.** Always check the ledger first, and never call it for a `merged`, `dropped` or `skipped` item.
+- Two processes must not run the same thread. Hold a lock file containing the PID, and take over only if that process is dead.
+
+Make each side effect safe to repeat:
+
+| Effect | Look first | Then |
+|---|---|---|
+| Worktree and branch | Does `alibi/<itemId>` exist? | Reset it to the last recorded commit, or create it |
+| Tirion edit | Is there a recorded commit for this stage? | Skip, or reset the worktree and redo it |
+| Push | Does the remote already have this commit? | Skip, or push |
+| PR | `gh pr list --head alibi/<itemId> --state all` | Reuse, or create |
+| Merge | Is the PR already `MERGED`? | Record it, or merge |
+| Report | Does tonight's report exist? | Write a temp file and rename it over the old one |
+
+Write the intent to the ledger before each effect and the result after it.
+
+## 8. The night
+
+- `npm run night` starts a supervisor, which runs the crew and restarts it after a crash with backoff, up to 10 times.
+- Wrap it in `caffeinate -i` on macOS so the Mac does not sleep. A launchd job can start it on a schedule.
+- The run window is 6.5 hours. When the queue is empty, rescan, queue new issues, retry items dropped for temporary errors, then move to the next target repo. If there is still nothing to do, log `idle` honestly and check again every 15 minutes.
+- Brakes, all in config: 30 items, 120 Tirion runs, 900 seconds per Tirion run, 3 failures in a row with the same cause, and a `.alibi/STOP` file. Any brake ends the run cleanly **and still writes the report**.
+
+## 9. Logs and Morning Report
+
+`runs/<date>/run.jsonl`, one line per event:
+
+```json
+{"ts":"2026-12-20T18:42:07.113Z","run":"2026-12-20","pid":4211,"item":"a1b2","agent":"verifier","event":"check","name":"mutants","ok":true,"detail":"7 of 8 caught","ms":41210}
+```
+
+Log every step start and end, handoff, retry, gate result, restart, resume and brake. Redact anything that looks like a token.
+
+`runs/<date>/report.md` must fit on one screen:
+1. **Needs you**: the one night-branch PR to review, plus anything uncertain
+2. **Merged**: issue, PR link, and its alibi ("caught 7 of 8 breaks")
+3. **Dropped, and why**
+4. **What went wrong**: crashes, resumes, retries
+5. **Numbers**: items, Tirion runs, tokens, duration, issues before and after
+
+Code fills in every number and link from the ledger. The model writes only the opening summary and wording. Use a light case-file tone, such as "Case closed: 9. Alibi didn't hold: 3." Also send the report to a Discord webhook if `DISCORD_WEBHOOK_URL` is set.
+
+## 10. Project setup
+
+- TypeScript on Node 22.18 or later, tests with `node:test`, MIT licence
+- `@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`. **Never install the `@omega` scope.** Omega's examples import `@omega/core`; use `@future-agi/omega-core` instead.
+
+| Variable | Use |
+|---|---|
+| `TARGET_REPO` | Path to the target checkout |
+| `SONAR_TOKEN`, `SONAR_ORG`, `SONAR_PROJECT_KEY` | SonarQube Cloud |
+| `ALIBI_MODEL` | Omega model as `vendor:model`, plus that vendor's key variable |
+| `TEST_DATABASE_URL` | Local throwaway Postgres only |
+| `DISCORD_WEBHOOK_URL` | Optional |
+
+Commands: `npm run item -- <issueKey>`, `npm run night`, `npm run status`, `npm run report`, `npm run drill`.
+
+Suggested files: `src/cli.ts`, `config.ts`, `ledger.ts`, `log.ts`, `git.ts`, `sonar.ts`, `tirion.ts`, `mutate.ts`, `guard.ts`, `workflow.ts`, `supervisor.ts`, and `crew/planner.ts`, `crew/verifier.ts`, `crew/reporter.ts`.
+
+## 11. Pull-the-plug drill
+
+`npm run drill` sends `SIGKILL` at three points on a real item: during a Tirion edit, after the gate but before the merge, and while writing the report. After each restart it checks that:
+- no finished step ran again
+- there is exactly one branch, one PR and one merge for the item
+- the run log shows the kill and the resume
+
+Save the output in `runs/drill/`.
+
+## 12. Done means
+
+- [ ] One item goes from issue to merged PR with no help
+- [ ] A failing gate blocks a merge, shown in a real run
+- [ ] The drill passes at all three points
+- [ ] A 6-hour untouched run has a complete log and report
+- [ ] `alibi` itself passes its own quality gate, with real tests
+- [ ] A new user can set it up from the README
