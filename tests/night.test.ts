@@ -166,6 +166,35 @@ test('a killed second pass reconciles its own merge without touching the first d
   assert.equal(f.ledger.items(day).length, 2);
 });
 
+test('a second pass that exhausts its reworks is not started again that night', async t => {
+  const f = fakeNight(t);
+  const rejected = fakeItem(t);
+  const [job] = makeJobs(f.root, [finding('a')]);
+  const started: string[] = [];
+  rejected.ops.gate = async item => {
+    rejected.calls.gates++;
+    return { ok: false, sha: item.fixSha!, analysisId: 'rejected', detail: 'Gate rejected' };
+  };
+  f.run.deadline = f.clock.now() + 31 * 60_000;
+  await f.loop({ snapshot: async () => ({ jobs: [job], sha, issues: 1 }),
+    ask: async (_role, _thread, input) => _role === 'verifier' ? '' : JSON.stringify([answer(JSON.parse(input)[0].itemId)]),
+    execute(item, controls) {
+      started.push(item.id);
+      rejected.pr.headRefName = itemBranch(item.plan!, day);
+      return runOne(join(f.root, 'omega.sqlite'), new Machine(f.ledger, rejected.ops, item, rejected.pr.baseRefName, f.emit, undefined, controls));
+    },
+  }).work();
+  assert.deepEqual(started, [job.id, `${job.id}-retry`]);
+  assert.equal(rejected.calls.gates, 6);
+  assert.deepEqual(rejected.calls.merges, []);
+  assert.equal(f.ledger.items(day).length, 2);
+  const retry = f.ledger.item(`${job.id}-retry`, day)!;
+  assert.equal(retry.status, 'dropped');
+  assert.equal(retry.reworks, 2);
+  assert.equal(retry.reason, 'Gate rejected');
+  assert.ok(f.logs.filter(row => row.event === 'idle').length > 1);
+});
+
 test('night option overrides accept both options without changing their defaults', () => {
   assert.deepEqual(nightOptions([]), { hours: 6.5, maxItems: 80 });
   assert.deepEqual(nightOptions(['--hours', '0.5', '--max-items', '2']), { hours: 0.5, maxItems: 2 });

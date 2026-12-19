@@ -6,6 +6,7 @@ import { message } from './log.ts';
 import type { Emit } from './log.ts';
 import { itemBranch, planSchema, terminal, verdictSchema, type Check, type Plan, type PR, type Verdict, witnessPath } from './model.ts';
 import { evidence } from './evidence.ts';
+import { UnsafeGitRef } from './git.ts';
 import { Halt, healthy, JobStopped, NightStop, Outage, retryService } from './service.ts';
 import type { Health, Pause, Retry } from './service.ts';
 import { issueKeys } from './jobs.ts';
@@ -67,7 +68,10 @@ export class Machine {
     } catch (error) {
       if (error instanceof JobStopped) await this.cleanupStoppedJob();
       this.record('step-error', { step, attempt, detail: message(error), ms: Date.now() - start });
-      throw error;
+      if (!(error instanceof UnsafeGitRef)) throw error;
+      // A bad cleanup ref cannot undo a merge already confirmed by GitHub.
+      const outcome = this.item.outcome === 'merged' ? 'merged' : 'dropped';
+      this.save({ step: 'close', status: outcome, outcome, reason: error.message, failureCause: error.message });
     }
   }
   private async cleanupStoppedJob(): Promise<void> {
@@ -76,7 +80,9 @@ export class Machine {
   }
   async verdict(stage: 'witness' | 'fix' | 'gate', checks: Check[], coverageOnly = false): Promise<boolean> {
     const failed = checks.filter(check => !check.ok);
-    const explanation = evidence(failed.length ? failed.map(check => check.detail).join('\n') : `${stage} checks passed`, this.ledger.clean);
+    const detail = evidence(failed.map(check => check.detail).join('\n'), this.ledger.clean);
+    const explanation = failed.length === 0 ? `${stage} checks passed`
+      : detail.trim() ? detail : this.item.reason ?? this.item.priorReason ?? `${stage} checks failed without details`;
     const verdict = verdictSchema.parse({ itemId: this.plan.itemId, stage, ok: failed.length === 0, checks, explanation });
     this.record('handoff', { verdict });
     if (verdict.ok) return true;
@@ -86,7 +92,7 @@ export class Machine {
       ? 'Use only file reading and editing tools, with no shell commands. Read only inside this folder; do not open node_modules.'
       : await this.controls.explain?.({ ...verdict, stage: coverageOnly ? 'witness' : stage }, witnessRetry ? witnessPath(this.plan) : this.plan.file);
     const cause = `${stage}: ${failed.map(check => check.name === 'Tirion edit' ? check.detail : check.name).join(', ')}`;
-    if (permanent || this.item.retryOf || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
+    if (permanent || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
     else {
       this.save({ step: witnessRetry ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
         ...(coverageOnly ? { pinBase: this.item.witnessSha, priorFixHead: this.item.fixSha,
