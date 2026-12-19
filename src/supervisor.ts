@@ -3,7 +3,7 @@ import { nightLimits } from './config.ts';
 import type { Ledger, Run } from './ledger.ts';
 import { message } from './log.ts';
 import type { Emit } from './log.ts';
-import { newRun, switchPhase } from './night-control.ts';
+import { NightControl, newRun, switchPhase } from './night-control.ts';
 import type { Clock, NightOptions } from './night-control.ts';
 
 export type WorkerExit = 'stopped' | 'deadline' | 'crashed';
@@ -68,7 +68,13 @@ async function drive(ledger: Ledger, run: Run, ports: Ports, emit: Emit): Promis
     if (run.stop) break;
     const exit = await runWorker(ledger, run, ports, emit);
     run = ledger.run(run.date)!;
-    if (exit === 'deadline') run.stop ??= 'Active job grace period ended; worker stopped for reconciliation';
+    if (exit === 'deadline') {
+      new NightControl(ledger, run, ports.clock, emit, ports.stop).settleWait();
+      run.stop ??= 'Active job grace period ended; worker stopped for reconciliation';
+    } else if (run.waitingUntil !== undefined) {
+      run.waitingUntil = undefined;
+      ledger.saveRun(run);
+    }
     if (ports.stop()) run.stop ??= 'Supervisor stopped';
     if (run.stop || !await restart(ledger, run, ports, emit)) break;
   }
@@ -111,7 +117,7 @@ async function restart(ledger: Ledger, run: Run, ports: Ports, emit: Emit): Prom
   ledger.event(run.active ?? null, 'restart', { wait });
   emit('restart', { wait });
   const remaining = run.deadline + (run.active ? nightLimits.graceMs : 0) - ports.clock.now();
-  if (remaining > 0) await ports.clock.sleep(Math.min(wait, remaining));
+  if (remaining > 0) await new NightControl(ledger, run, ports.clock, emit, ports.stop).wait(Math.min(wait, remaining));
   resume(ledger, run, emit);
   return true;
 }

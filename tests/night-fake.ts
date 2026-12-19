@@ -17,7 +17,7 @@ export const makeJobs = (root: string, issues: Issue[], text = source) => {
   writeFileSync(join(root, 'example.ts'), text);
   return groupJobs(root, issues);
 };
-export const answer = (id: string) => ({ itemId: id, risk: 'low', preserve: 'Return 2 when x is zero' });
+export const answer = (id: string) => ({ itemId: id, risk: 'low', value: 'medium', preserve: 'Return 2 when x is zero' });
 
 export function fakeNight(t: TestContext, date = day) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'alibi-night-')));

@@ -28,8 +28,8 @@ test('usage limit clears after two hours without spending rework or recording a 
   assert.equal(machine.saved().status, 'merged');
   assert.equal(f.run.crashes, 0);
   assert.equal(f.run.failures, undefined);
-  assert.deepEqual(f.ledger.events(day, 'outage wait').map(event => (event as { minutes: number }).minutes), [1, 5, 15, 30, 30, 30, 30]);
-  assert.equal(f.run.time.outage, 141 * 60_000);
+  assert.deepEqual(f.ledger.events(day, 'outage wait').map(event => (event as { minutes: number }).minutes), [1, ...Array<number>(24).fill(5)]);
+  assert.equal(f.run.time.outage, 121 * 60_000);
   assert.ok(f.logs.every(row => row.event !== 'outage wait' || /usage/.test(String(row.detail))));
 });
 

@@ -17,8 +17,9 @@ import { terminal } from './model.ts';
 import { localDate } from './night.ts';
 import { nightOptions, realClock } from './night-control.ts';
 import type { NightOptions } from './night-control.ts';
-import { finishNight } from './report.ts';
+import { finishNight, finishOffline } from './report.ts';
 import { preflight } from './preflight.ts';
+import { macPower, requireAC } from './power.ts';
 import { runtime } from './runtime.ts';
 import { launchWorker, supervise } from './supervisor.ts';
 import { checkTirionLock } from './tirion-guard.ts';
@@ -52,11 +53,15 @@ function select(key: string, ledger: Ledger, date: string, sha: string, jobs: Jo
 async function main(argv: string[], clean: Clean): Promise<void> {
   const [name, argument, extra] = argv;
   const options = name === 'night' ? nightOptions(argv.slice(1)) : undefined;
-  if (!options && (extra || (name === 'issues' ? argument !== undefined && argument !== '--new' : name !== 'item' || !argument))) {
-    throw new Error('Usage: npm run night [-- --hours N --max-items N] | npm run issues [-- --new] | npm run item -- <issueKey>');
+  if (!options && (extra || (name === 'issues' ? argument !== undefined && argument !== '--new' : !['item', 'finish'].includes(name ?? '') || !argument))) {
+    throw new Error('Usage: npm run night [-- --hours N --max-items N] | npm run issues [-- --new] | npm run item -- <issueKey> | npm run finish -- <runId>');
   }
   const home = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
   const config = readConfig(home);
+  if (options && process.platform === 'darwin') {
+    requireAC(macPower());
+    console.error('Keep your Mac plugged in and the lid open during the run.');
+  }
   if (options) await preflight(config);
   const folder = join(home, '.alibi');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -73,7 +78,10 @@ async function main(argv: string[], clean: Clean): Promise<void> {
       try {
         ledger.bind(config.target, config.project, config.database);
         if (options) await overnight(config, ledger, folder, options);
-        else await execute(name, argument, config, ledger, folder);
+        else if (name === 'finish') {
+          const github = new GitHub(config.target);
+          console.log(finishOffline(home, ledger, argument!, (branch, review) => github.nightDraft(branch, review, false), Date.now()));
+        } else await execute(name, argument, config, ledger, folder);
       } finally { ledger.close(); }
     } finally { unlockCrew?.(); }
   } finally { release(); }
@@ -121,7 +129,7 @@ async function overnight(config: Config, ledger: Ledger, folder: string, options
   const stopping = () => controller.signal.aborted;
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  const awake = process.platform === 'darwin' ? spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }) : undefined;
+  const awake = process.platform === 'darwin' ? spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], { stdio: 'ignore' }) : undefined;
   awake?.on('error', () => console.error('Could not start caffeinate; keep this machine awake during the run'));
   const file = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './night-worker.ts' : './night-worker.js', import.meta.url));
   const emit = (date: string) => createLog(config.home, date, ledger.clean);

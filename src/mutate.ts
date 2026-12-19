@@ -10,7 +10,7 @@ const swaps = new Map([
   ['<', '>='], ['>=', '<'], ['>', '<='], ['<=', '>'], ['+', '-'], ['-', '+'],
 ]);
 export type Mutant = { start: number; end: number; replacement: string; label: string };
-export type Inspection = { name: string; identity?: string; mutants: Mutant[]; source: string; reason?: string; proof?: 'type-only' };
+export type Inspection = { name: string; identity?: string; mutants: Mutant[]; source: string; lines?: { start: number; end: number; declaration: number }; reason?: string; proof?: 'type-only' };
 const typeOnlyRules = new Set(['typescript:S6759']);
 
 function functionBody(node: ts.Node): node is ts.FunctionLikeDeclaration & { body: ts.Node } {
@@ -112,7 +112,7 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'colu
   if (/\b(?:@generated|automatically generated|auto-generated|do not edit)\b/i.test(source.split('\n').slice(0, 8).join('\n'))) {
     return skipped('Generated file');
   }
-  if (typeOnly) return { name: issue.file, identity: 'type-only:file', mutants: [], source, proof: 'type-only' };
+  if (typeOnly) return { name: issue.file, identity: 'type-only:file', mutants: [], source: '', proof: 'type-only' };
   const file = ts.createSourceFile(issue.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   let fn = issue.line && issue.line <= file.getLineStarts().length ? containingFunction(file, issue.line, issue.column) : undefined;
   const index = functionIndex(file);
@@ -130,6 +130,9 @@ export function inspect(root: string, issue: Pick<Issue, 'file' | 'line' | 'colu
   if (!fn) return skipped('No matching TypeScript function');
   const mutants = candidates(fn.body, file);
   return { name: nameOf(fn, file), identity: indexKey(index, fn), mutants, source: fn.getText(file),
+    lines: { start: file.getLineAndCharacterOfPosition(fn.body.getStart(file)).line + 1,
+      end: file.getLineAndCharacterOfPosition(fn.body.end - 1).line + 1,
+      declaration: file.getLineAndCharacterOfPosition(fn.getStart(file)).line + 1 },
     reason: mutants.length < 3 ? 'Fewer than 3 possible mutants' : undefined };
 }
 

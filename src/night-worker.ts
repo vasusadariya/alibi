@@ -7,6 +7,7 @@ import { claimLock, ownsRunLock } from './lock.ts';
 import { createLog, message } from './log.ts';
 import { NightControl, realClock } from './night-control.ts';
 import { NightLoop } from './night-loop.ts';
+import { macPower } from './power.ts';
 import { runtime } from './runtime.ts';
 import { Halt, NightStop } from './service.ts';
 import { checkTirionLock } from './tirion-guard.ts';
@@ -37,13 +38,14 @@ async function worker(date: string, owner: number): Promise<void> {
       // Omega's detached group can outlive the old worker. Do not even construct
       // the runtime (which inspects the worktree) while that group can still write.
       checkTirionLock(folder);
+      const checkPower = () => control.checkPower(macPower());
       const ports = runtime(config, ledger, folder, date, (event, data) => {
         control.save();
         emit(event, data);
       }, {
-        run: state, owner, retry: control.retry, seconds: control.editSeconds,
+        run: state, owner, retry: control.retry, seconds: control.editSeconds, checkPower,
       });
-      state.stop = await new NightLoop(control, { ...ports, ask: omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL) }).work();
+      state.stop = await new NightLoop(control, { ...ports, checkPower, ask: omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL) }).work();
     } catch (error) {
       if (!(error instanceof NightStop || error instanceof Halt)) throw error;
       state.stop = error.message;

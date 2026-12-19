@@ -91,13 +91,13 @@ test('both roles run as real Omega agent steps against an in-memory model provid
   const provider: ModelProvider = { id: 'fake:local', supports: ['text'], async generate(request) {
     const messages = JSON.stringify(request.messages);
     assert.match(messages, /payload-for-test/);
-    if (messages.includes('Order the supplied jobs')) {
+    if (messages.includes('Rate the supplied jobs')) {
       assert.match(messages, /0123456789abcdef/);
       assert.match(messages, /one sentence naming the inputs and outputs/);
     } else {
       assert.match(messages, /surviving mutant means the test is too weak/);
     }
-    return { content: messages.includes('Order the supplied jobs') ? 'plan answer' : 'advice answer' };
+    return { content: messages.includes('Rate the supplied jobs') ? 'plan answer' : 'advice answer' };
   } };
   const ask = omegaCrew(join(f.root, 'omega.sqlite'), provider.id, provider);
   assert.equal(await ask('planner', 'test-plan', 'payload-for-test'), 'plan answer');

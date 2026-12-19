@@ -10,7 +10,7 @@ import type { Health, Retry } from './service.ts';
 import { issueKeys } from './jobs.ts';
 import { evidence } from './evidence.ts';
 
-type NightDependencies = { trees: Trees; checks: Checks; sonar: Sonar; ledger: Ledger; emit: Emit; lcov: string; retry?: Retry; run?: Run; githubHealth?: Health };
+type NightDependencies = { trees: Trees; checks: Checks; sonar: Sonar; ledger: Ledger; emit: Emit; lcov: string; retry?: Retry; run?: Run; githubHealth?: Health; checkPower?: () => void };
 
 export function localDate(now = new Date()): string {
   const pad = (number: number) => String(number).padStart(2, '0');
@@ -64,7 +64,10 @@ export class NightRun {
     if (mode === 'list' || mode === 'refresh' || state.scanned !== sha || coverage) {
       record('step-start', 'Scan night branch and confirm LONG classification');
       ledger.event(null, 'intent', { name: 'scan night branch', sha });
-      await this.service('scan night branch', () => sonar.branch(root, sha, this.branch, coverage));
+      await this.service('scan night branch', () => {
+        this.deps.checkPower?.();
+        return sonar.branch(root, sha, this.branch, coverage);
+      });
       state.scanned = sha;
       save();
       ledger.event(null, 'effect result', { name: 'scan night branch', sha });

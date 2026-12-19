@@ -4,6 +4,7 @@ import { checkEnvFiles, present } from './config.ts';
 import type { Config } from './config.ts';
 import { hash, runIdPattern, shaSchema } from './model.ts';
 import { checked, command } from './process.ts';
+import { JobStopped } from './service.ts';
 
 export function git(root: string, ...args: string[]): string {
   return checked(command('git', ['-c', 'core.hooksPath=/dev/null', '-C', root, ...args], root), `git ${args[0]}`);
@@ -19,11 +20,15 @@ function refs(root: string, ref: string, execute = git): string | undefined {
   return result ? shaSchema.parse(result.split('\t')[0]) : undefined;
 }
 
-const jobRef = new RegExp(`^alibi/${runIdPattern.source}-[0-9a-f]{16}$`);
+const jobRef = new RegExp(`^alibi/${runIdPattern.source}-[0-9a-f]{16}(?:-retry)?$`);
 const nightRef = new RegExp(`^branch-night-${runIdPattern.source}$`);
 
+export class UnsafeGitRef extends JobStopped {
+  constructor(operation: 'push' | 'deletion') { super(`Unsafe ${operation} ref: invalid Alibi branch name`); }
+}
+
 export function deleteJobBranch(root: string, branch: string, expected: string, execute = git): boolean {
-  if (!jobRef.test(branch)) throw new Error('Unsafe deletion ref');
+  if (!jobRef.test(branch)) throw new UnsafeGitRef('deletion');
   const sha = shaSchema.parse(expected);
   const ref = `refs/heads/${branch}`;
   const remote = refs(root, ref, execute);
@@ -34,8 +39,8 @@ export function deleteJobBranch(root: string, branch: string, expected: string, 
 }
 
 export function push(root: string, sha: string, branch: string, execute = git): void {
+  if (!nightRef.test(branch) && !jobRef.test(branch)) throw new UnsafeGitRef('push');
   shaSchema.parse(sha);
-  if (!nightRef.test(branch) && !jobRef.test(branch)) throw new Error('Unsafe push ref');
   const ref = `refs/heads/${branch}`;
   if (refs(root, ref, execute) !== sha) execute(root, 'push', 'origin', `${sha}:${ref}`);
 }

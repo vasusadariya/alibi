@@ -14,7 +14,7 @@ try {
   const wrapper = fileURLToPath(new URL('./tirion-child-fixture.ts', import.meta.url));
   const profile = createShellSubagentProfile({ command: process.execPath, args: ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', wrapper],
     cwd: root, timeoutMs: 10_000 });
-  const task = mode === 'receipt' ? 'fake prompt\n--mode build' : 'keep running';
+  const task = mode === 'receipt' ? 'fake prompt\n--mode build' : mode === 'denial' ? 'deny read' : 'keep running';
   const stdin = JSON.stringify({ owner: process.pid, task, seconds: 10, readOnly: mode === 'receipt' });
   const start = await supervisor.start({ profile, sandbox, task, stdin });
   const end = await supervisor.wait(start.id);

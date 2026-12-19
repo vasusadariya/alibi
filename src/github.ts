@@ -80,11 +80,11 @@ export class GitHub {
     const raw = this.execute(['api', '--hostname', 'github.com', `repos/${this.repo}`], 'GitHub health');
     return z.object({ full_name: z.string() }).parse(JSON.parse(raw)).full_name.toLowerCase() === this.repo.toLowerCase();
   }
-  nightDraft(branch: string, review: Review): string | undefined {
+  nightDraft(branch: string, review: Review, updateExisting = true): string | undefined {
     const existing = this.find(branch, 'main');
     if (existing) {
       if (existing.state !== 'OPEN' || !existing.isDraft) throw new Error('Existing night PR is not an open draft; left unchanged');
-      this.update(existing.number, review);
+      if (updateExisting) this.update(existing.number, review);
       return existing.url;
     }
     const comparison = this.api('GET', `compare/main...${encodeURIComponent(branch)}`);

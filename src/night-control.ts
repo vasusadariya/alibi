@@ -4,6 +4,7 @@ import { evidence } from './evidence.ts';
 import type { Ledger, Phase, Run } from './ledger.ts';
 import { message } from './log.ts';
 import type { Emit } from './log.ts';
+import type { Power } from './power.ts';
 import type { Health } from './service.ts';
 import { Halt, healthy, JobStopped, NightStop, outageMinutes } from './service.ts';
 
@@ -88,10 +89,40 @@ export class NightControl {
   editSeconds = (): number => Math.max(1, Math.min(nightLimits.editSeconds,
     Math.floor((this.state.deadline + nightLimits.graceMs - this.clock.now()) / 1000)));
 
+  checkPower(power: Power | undefined): void {
+    if (!power) return;
+    const previous = this.state.power;
+    this.state.power = power.source;
+    if (power.source === 'battery' && previous !== 'battery') {
+      this.record('battery warning', { charge: power.charge, at: new Date(this.clock.now()).toISOString(),
+        detail: `Mac switched to battery (${power.charge === undefined ? 'charge unknown' : `${power.charge}%`})` });
+    } else if (previous !== power.source) this.save();
+  }
+
+  settleWait(): boolean {
+    const due = this.state.waitingUntil;
+    if (due === undefined) return false;
+    this.state.waitingUntil = undefined;
+    const end = this.clock.now();
+    if (end - due <= 120_000) { this.save(); return false; }
+    switchPhase(this.state, this.state.phase, due);
+    this.state.since = end;
+    this.state.suspended = (this.state.suspended ?? 0) + end - due;
+    this.record('machine asleep or suspended', { start: new Date(due).toISOString(), end: new Date(end).toISOString(), ms: end - due });
+    return true;
+  }
+
+  wait = async (ms: number): Promise<boolean> => {
+    this.state.waitingUntil = this.clock.now() + ms;
+    this.save();
+    await this.clock.sleep(ms);
+    return this.settleWait();
+  };
+
   private async sleepUntil(until: number): Promise<void> {
     while (this.clock.now() < until) {
       this.boundary();
-      await this.clock.sleep(Math.min(15_000, until - this.clock.now()));
+      if (await this.wait(Math.min(15_000, until - this.clock.now()))) return;
     }
   }
   async idle(): Promise<void> {

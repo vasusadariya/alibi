@@ -15,12 +15,12 @@ import { Sonar } from './sonar.ts';
 import { runOne } from './workflow.ts';
 
 export function runtime(config: Config, ledger: Ledger, folder: string, date: string, emit: Emit,
-  opts: { run?: Run; owner?: number; retry?: Retry; seconds?: () => number } = {}) {
+  opts: { run?: Run; owner?: number; retry?: Retry; seconds?: () => number; checkPower?: () => void } = {}) {
   const github = new GitHub(config.target);
   const trees = new Trees(config);
   const checks = new Checks(config, ledger.clean, opts.owner);
   const sonar = new Sonar(config);
-  const night = new NightRun(date, { ledger, trees, checks, sonar, emit, lcov: join(folder, 'night.lcov'), retry: opts.retry, run: opts.run, githubHealth: () => github.health() });
+  const night = new NightRun(date, { ledger, trees, checks, sonar, emit, lcov: join(folder, 'night.lcov'), retry: opts.retry, run: opts.run, checkPower: opts.checkPower, githubHealth: () => github.health() });
   const lcov = (id: string) => join(folder, `${date}-${id}.lcov`);
   const ops = operations({ trees, checks, sonar, github, project: config.project, night: night.branch, date,
     lcov, clean: ledger.clean, refresh: item => night.refresh(item), tirionTimeout: opts.seconds });
