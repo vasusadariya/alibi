@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { parseEdit, permissionRefused } from '../src/tirion.ts';
 import { checkTirionLock, guardedTirion, tirionExecutable } from '../src/tirion-guard.ts';
 
 const worker = fileURLToPath(new URL('./tirion-guard-fixture.ts', import.meta.url));
@@ -26,6 +27,13 @@ if (task.startsWith('fake prompt')) {
   console.log(JSON.stringify({ task, args: process.argv.slice(2) }));
   console.error('fake stderr');
   process.exitCode = 7;
+} else if (task === 'deny read') {
+  const args = process.argv.slice(2);
+  if (args[args.indexOf('--format') + 1] !== 'jsonl') process.exit(99);
+  console.log(JSON.stringify({ type: 'tool_call_started', data: { call_id: '1', tool_name: 'read_slice', input: { path: 'node_modules/canary' } } }));
+  console.log(JSON.stringify({ type: 'approval_denied', data: { toolCallId: '1', reason: 'canary' } }));
+  fs.writeFileSync(args[args.indexOf('--result-file') + 1], JSON.stringify({ stop_reason: 'fail_on_ask' }));
+  process.exitCode = 1;
 } else {
   process.on('SIGTERM', () => {});
   setInterval(() => fs.appendFileSync('writes', '.'), 20);
@@ -34,7 +42,7 @@ if (task.startsWith('fake prompt')) {
   fs.renameSync('starting', 'started');
 }
 `, { mode: 0o700 });
-  function launch(mode: 'receipt' | 'edit') {
+  function launch(mode: 'receipt' | 'edit' | 'denial') {
     const child = spawn(process.execPath, ['--experimental-strip-types', worker, mode], {
       cwd: root, detached: true, env: { ...process.env, PATH: `${folder}:${dirname(process.execPath)}:/usr/bin:/bin` },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -70,6 +78,16 @@ test('guard preserves the Tirion subprocess stdout, stdin, stderr and exit statu
   assert.equal(result.stderr.trim(), 'fake stderr');
   assert.doesNotThrow(() => checkTirionLock(f.folder));
   assert.equal(existsSync(join(f.folder, 'tirion.lock')), false);
+});
+
+test('guard forwards only sanitized permission evidence from the stream', { skip: process.platform === 'win32' }, async t => {
+  const run = await fixture(t).launch('denial').done;
+  assert.equal(run.code, 0, run.stderr);
+  const result = JSON.parse(run.stdout);
+  const edit = parseEdit(result.exitCode, result.stdout, '', 'failed');
+  assert.ok(permissionRefused(edit));
+  assert.deepEqual(edit.refusal, { tool: 'read_slice', path: 'node_modules/[dependency]' });
+  assert.doesNotMatch(result.stdout, /canary/);
 });
 
 test('guard launch contains only the fixed wrapper and rejects relative executable configuration', () => {

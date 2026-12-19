@@ -15,7 +15,7 @@ export async function healthy(probe: Health): Promise<boolean> {
 export class NightStop extends Error {}
 export class Outage extends Error {}
 export class Halt extends Error {}
-export const outageMinutes = (attempt: number) => [1, 5, 15][attempt] ?? 30;
+export const outageMinutes = (attempt: number) => attempt === 0 ? 1 : 5;
 
 export async function retryService<T>(name: string, action: () => T | Promise<T>,
   report: (detail: string) => void, pause: Pause = delay): Promise<T> {

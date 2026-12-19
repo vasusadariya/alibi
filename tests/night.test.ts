@@ -5,6 +5,11 @@ import { test } from 'node:test';
 import { childEnv, nightLimits } from '../src/config.ts';
 import type { Item } from '../src/ledger.ts';
 import { brake, nightOptions } from '../src/night-control.ts';
+import { Machine } from '../src/machine.ts';
+import { itemBranch } from '../src/model.ts';
+import { fakeItem } from './fake-item.ts';
+import { runOne } from '../src/workflow.ts';
+import { join } from 'node:path';
 import { answer, day, fakeNight, finding, makeJobs, source } from './night-fake.ts';
 
 const sha = 'a'.repeat(40);
@@ -73,9 +78,8 @@ test('only newly discovered jobs are planned; queued jobs refresh moved source a
     async ask(_role, _thread, input) {
       const jobs = JSON.parse(input) as { itemId: string; findings: { key: string }[] }[];
       plans.push(jobs.map(job => job.findings[0].key).sort());
-      const order = ['first', 'moved', 'vanished', 'new'];
-      return JSON.stringify(jobs.sort((a, b) => order.indexOf(a.findings[0].key) - order.indexOf(b.findings[0].key))
-        .map(job => answer(job.itemId)));
+      return JSON.stringify(jobs.map(job => ({ ...answer(job.itemId),
+        value: ({ first: 'high', moved: 'medium', vanished: 'low' } as Record<string, string>)[job.findings[0].key] ?? 'medium' })));
     },
     async execute(item) {
       executed.push(item);
@@ -122,10 +126,44 @@ test('a process killed during planning resumes the persisted planning batch', as
   const jobs = makeJobs(f.root, [finding('a')]);
   saved.maxItems = 1;
   await f.loop({ snapshot: async () => ({ jobs, sha, issues: 1 }), async ask(_role, thread) {
-    assert.equal(thread, `${day}:plan:${batch.id}:1`);
+    assert.equal(thread, `${day}:plan:${batch.id}:batch:0:1`);
     return JSON.stringify([answer(jobs[0].id)]);
   } }, saved).work();
   assert.equal(f.ledger.item(jobs[0].id, day)?.status, 'merged');
+});
+
+test('a killed second pass reconciles its own merge without touching the first draft', async t => {
+  const f = fakeNight(t);
+  const [job] = makeJobs(f.root, [finding('a')]);
+  f.ledger.save({ date: day, id: job.id, issueKey: 'a', status: 'dropped', step: 'close', reworks: 2,
+    pr: 1, reason: 'Gate rejected', plan: job.plan });
+  const fixture = fileURLToPath(new URL('./night-crash-fixture.ts', import.meta.url));
+  const child = spawnSync(process.execPath, ['--experimental-strip-types', fixture, day, 'second-pass'], {
+    cwd: f.root, env: childEnv(), timeout: 15_000, encoding: 'utf8',
+  });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  const saved = f.ledger.run(day)!;
+  assert.equal(saved.active, `${job.id}-retry`);
+  const retry = f.ledger.item(saved.active!, day)!;
+  assert.equal(retry.priorReason, 'Gate rejected');
+  assert.equal(retry.base, sha);
+  assert.equal(itemBranch(retry.plan!, day), `alibi/${day}-${job.id}-retry`);
+  const fixtureItem = fakeItem(t);
+  fixtureItem.ops.open = () => assert.fail('Do not open another PR');
+  fixtureItem.ops.merge = () => assert.fail('Do not merge again');
+  fixtureItem.ops.pr = number => {
+    assert.equal(number, 2);
+    return { ...fixtureItem.pr, number, state: 'MERGED', isDraft: false, headRefName: itemBranch(retry.plan!, day) };
+  };
+  saved.deadline = f.clock.now() + 30_000;
+  await f.loop({ snapshot: async () => ({ jobs: [job], sha, issues: 1 }),
+    execute: (item, controls) => runOne(join(f.root, 'retry-omega.sqlite'),
+      new Machine(f.ledger, fixtureItem.ops, item, `branch-night-${day}`, f.emit, undefined, controls)),
+  }, saved).work();
+  assert.equal(f.ledger.item(retry.id, day)?.status, 'merged');
+  assert.equal(f.ledger.item(job.id, day)?.pr, 1);
+  assert.equal(f.ledger.item(job.id, day)?.status, 'dropped');
+  assert.equal(f.ledger.items(day).length, 2);
 });
 
 test('night option overrides accept both options without changing their defaults', () => {

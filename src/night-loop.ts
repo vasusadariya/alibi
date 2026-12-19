@@ -15,6 +15,7 @@ export type LoopPorts = {
   execute(item: Item, controls: MachineControls): Promise<void>;
   ask: Ask;
   baseline?(): Promise<void>;
+  checkPower?(): void;
 };
 
 export class NightLoop {
@@ -31,12 +32,14 @@ export class NightLoop {
       for (;;) {
         // Bookkeeping of a terminal job is safe even if a stop arrived after its last step.
         if (this.run.active) await this.runActive();
+        this.ports.checkPower?.();
         await this.recheckBaseline();
         this.control.boundary();
         const snapshot = await this.snapshot();
         await this.discover(snapshot.jobs);
         this.control.boundary();
         if (!this.run.queue.length) {
+          if (this.claimRetry(snapshot)) continue;
           this.run.rescan = true;
           await this.control.idle();
           continue;
@@ -91,6 +94,9 @@ export class NightLoop {
     if (!batch.length) this.control.record('handoff', { agent: 'planner', plan: [], detail: 'No eligible jobs to send to model' });
     for (const decision of plan) this.enqueue(byId.get(decision.itemId)!, decision);
     this.run.queue.push(...plan.map(decision => decision.itemId));
+    const model = plan.filter(decision => decision.origin === 'model').length;
+    this.run.plannerModel = (this.run.plannerModel ?? 0) + model;
+    this.run.plannerFallback = (this.run.plannerFallback ?? 0) + plan.length - model;
     this.run.planned = true;
     this.run.batch = undefined;
     this.control.save();
@@ -127,6 +133,29 @@ export class NightLoop {
     this.control.record('job refreshed', { sha: snapshot.sha, findings: job.findings, mutants: job.info.mutants.length });
   }
 
+  private claimRetry(snapshot: Snapshot): boolean {
+    const items = this.ledger.items(this.run.date);
+    for (const first of items) {
+      if (first.status !== 'dropped' || first.retryOf || first.disposition || !first.plan) continue;
+      if (items.some(item => item.status === 'merged' && issueKeys(item).some(key => issueKeys(first).includes(key)))) continue;
+      const id = `${first.id}-retry`;
+      const saved = items.find(item => item.id === id);
+      if (saved && (terminal(saved.status) || saved.step !== 'prepare')) continue;
+      const job = currentJob(snapshot.jobs, first.id, issueKeys(first));
+      if (!job?.plan) continue;
+      const item: Item = { id, retryOf: first.id, priorReason: first.reason ?? first.failureCause,
+        date: this.run.date, issueKey: job.findings[0].key, issueKeys: job.findings.map(issue => issue.key),
+        status: 'queued', step: 'prepare', reworks: 0, base: snapshot.sha,
+        plan: { ...job.plan, itemId: first.plan.itemId, risk: first.plan.risk, preserve: first.plan.preserve, retry: true } };
+      this.ledger.save(item);
+      this.run.active = id;
+      this.run.jobs++;
+      this.control.record('second pass', { retryOf: first.id, detail: item.priorReason, sha: snapshot.sha });
+      return true;
+    }
+    return false;
+  }
+
   private async recheckBaseline(): Promise<void> {
     if ((this.run.failures?.count ?? 0) < nightLimits.failures) return;
     if (!this.ports.baseline) throw new Error('Missing night baseline check');
@@ -140,6 +169,7 @@ export class NightLoop {
     try {
       await this.ports.execute(item, {
         retry: this.control.retry, boundary: this.control.boundary, launch: this.control.launch,
+        headClock: { now: this.control.clock.now, sleep: this.control.wait },
         explain: (verdict, file) => explainRejection(verdict, this.ports.ask, `${this.run.date}:${item.id}:${verdict.stage}:${item.reworks}`,
           this.ledger.clean, (event, data) => this.control.record(event, data), file),
       });

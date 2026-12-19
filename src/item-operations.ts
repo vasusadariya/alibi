@@ -46,7 +46,8 @@ export function operations(deps: {
   date: string; tirionTimeout?: () => number;
 }): Ops {
   const { trees, github, checks, sonar, night } = deps;
-  const name = (plan: Plan) => `${deps.date}-${plan.itemId}`;
+  const suffix = (plan: Plan) => `${plan.itemId}${plan.retry ? '-retry' : ''}`;
+  const name = (plan: Plan) => `${deps.date}-${suffix(plan)}`;
   const branch = (plan: Plan) => itemBranch(plan, deps.date);
   const verifier = new Verification(trees, checks, name);
   const path = (plan: Plan) => trees.path(name(plan));
@@ -67,7 +68,7 @@ export function operations(deps: {
     existing: (item, plan) => verifier.prove(trees.open(name(plan), item.base!, branch(plan)), item.base!, plan),
     edit: (stage, item, plan) => {
       const root = stage === 'fix' ? withFix(item, plan, item.fixBaseBlob) : trees.open(name(plan), expected(stage, item), branch(plan));
-      return tirion(root, deps.clean(prompt(stage, plan, item.reason, item.advice)), deps.tirionTimeout?.());
+      return tirion(root, deps.clean(prompt(stage, plan, item.reason ?? item.priorReason, item.advice)), deps.tirionTimeout?.(), false, [plan.file, witnessPath(plan)]);
     },
     validate(stage, item, plan) {
       const root = path(plan);
@@ -102,7 +103,7 @@ export function operations(deps: {
       return sha;
     },
     prove: (item, plan) => verifier.prove(trees.open(name(plan), item.witnessSha!, branch(plan)), item.witnessSha!, plan, witnessPath(plan)),
-    recheck: (item, plan) => verifier.recheck(withFix(item, plan, item.fixBlob), item, plan, deps.lcov(plan.itemId)),
+    recheck: (item, plan) => verifier.recheck(withFix(item, plan, item.fixBlob), item, plan, deps.lcov(suffix(plan))),
     push(item, plan) {
       const root = trees.open(name(plan), item.fixSha!, branch(plan));
       push(root, cleanHead(root), branch(plan));
@@ -112,7 +113,7 @@ export function operations(deps: {
     clearRejection: number => github.clearRejection(number),
     draft: pr => github.draft(pr),
     pr: number => github.view(number),
-    gate: (item, plan, pr) => sonar.gate(path(plan), item.fixSha!, pr, deps.lcov(plan.itemId), { base: item.base!, file: plan.file }),
+    gate: (item, plan, pr) => sonar.gate(path(plan), item.fixSha!, pr, deps.lcov(suffix(plan)), { base: item.base!, file: plan.file }),
     reject: pr => github.reject(pr),
     ready: number => github.ready(number),
     merge: (number, sha, item, plan) => github.merge(number, sha, prReview(deps.project, night, item, plan, deps.clean)),

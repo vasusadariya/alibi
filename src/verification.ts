@@ -1,10 +1,11 @@
 import { hash, witnessPath, type Check, type Plan } from './model.ts';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
-import type ts from 'typescript';
-import { mutationCheck, sourcePath } from './mutate.ts';
-import { guard, inspectDiff } from './guard.ts';
+import { join, resolve } from 'node:path';
+import ts from 'typescript';
+import { inspect, mutationCheck, sourcePath } from './mutate.ts';
+import { guard, guardFinalDiff, inspectDiff } from './guard.ts';
 import type { Checks } from './checks.ts';
 import { restoreBlob } from './git.ts';
 import type { Trees } from './git.ts';
@@ -26,6 +27,52 @@ export function unchanged(root: string, item: Item, plan: Plan): Check {
   return { name: 'witness hash', ok, detail: ok ? 'Witness unchanged (or existing tests used)' : 'Witness file changed' };
 }
 
+export function coveredFunction(lcov: string, root: string, target: string,
+  lines: { start: number; end: number; declaration?: number }, name?: string): boolean {
+  for (const record of lcov.split(/^end_of_record\r?$/m)) {
+    const file = /^SF:(.+)$/m.exec(record)?.[1];
+    if (!file || resolve(root, file) !== resolve(root, target)) continue;
+    const hit = [...record.matchAll(/^DA:(\d+),(\d+)(?:,|$)/gm)]
+      .some(([, line, count]) => +line >= lines.start && +line <= lines.end && +count > 0);
+    if (!hit) continue;
+    // Loading a module can hit the declaration line without ever calling the function.
+    const declared = [...record.matchAll(/^FN:(\d+),(?:\d+,)?([^\r\n]+)$/gm)]
+      .some(([, line, label]) => +line === lines.declaration && label === name);
+    if (!declared || [...record.matchAll(/^FNDA:(\d+),([^\r\n]+)$/gm)]
+      .some(([, count, label]) => label === name && +count > 0)) return true;
+  }
+  return false;
+}
+
+function copiedSource(witness: string, original: string): boolean {
+  const parser = (text: string) => ts.createSourceFile('proof.ts', text, ts.ScriptTarget.Latest, true);
+  const tokens = (text: string) => {
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+    const output: string[] = [];
+    for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) output.push(scanner.getTokenText());
+    return JSON.stringify(output);
+  };
+  const source = parser(original);
+  const bodies = new Set<string>();
+  const collect = (node: ts.Node) => {
+    if (ts.isFunctionLike(node) && 'body' in node && node.body) bodies.add(tokens(node.body.getText(source)));
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  const file = parser(witness);
+  const check = (node: ts.Node): boolean => {
+    const specifier = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
+      : ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(node.expression) && node.expression.text === 'require')) ? node.arguments[0] : undefined;
+    if (specifier && ts.isStringLiteralLike(specifier) && ['vm', 'node:vm'].includes(specifier.text)) return true;
+    if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && ts.isIdentifier(node.expression) &&
+        ['eval', 'Function'].includes(node.expression.text)) return true;
+    if (ts.isFunctionLike(node) && 'body' in node && node.body && bodies.has(tokens(node.body.getText(file)))) return true;
+    return ts.forEachChild(node, check) ?? false;
+  };
+  return check(file);
+}
+
 export class Verification {
   readonly trees: Trees;
   readonly runner: Checks;
@@ -44,11 +91,26 @@ export class Verification {
   }
   async prove(root: string, sha: string, plan: Plan, witness?: string): Promise<Check[]> {
     const checks: Check[] = [];
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const check = await this.runner.tests(root, witness);
-      checks.push({ ...check, name: `old code test ${attempt}` });
-      if (!check.ok) return checks;
+    const target = plan.proof !== 'type-only' ? inspect(root, { ...plan, column: plan.findings?.[0]?.column }) : undefined;
+    if (witness && target && copiedSource(readFileSync(sourcePath(root, witness), 'utf8'), target.source)) {
+      return [{ name: 'real source', ok: false, detail: 'Do not evaluate copied source; import the real module and exercise its exported callers' }];
     }
+    const folder = plan.proof !== 'type-only' ? mkdtempSync(join(tmpdir(), 'alibi-proof-')) : undefined;
+    try {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const lcov = attempt === 1 && folder ? join(folder, 'proof.lcov') : undefined;
+        const check = await this.runner.tests(root, witness, lcov);
+        checks.push({ ...check, name: `old code test ${attempt}` });
+        if (!check.ok) return checks;
+        if (lcov) {
+          const lines = target?.lines;
+          const ok = !!lines && coveredFunction(readFileSync(lcov, 'utf8'), root, plan.file, lines, target?.name);
+          checks.push({ name: 'real source coverage', ok, detail: ok ? 'Hit the flagged function in its real file'
+            : 'No coverage hits inside the flagged function in its real file; exercise it through the real module' });
+          if (!ok) return checks;
+        }
+      }
+    } finally { if (folder) rmSync(folder, { recursive: true, force: true }); }
     if (plan.proof !== 'type-only') checks.push(await this.mutants(sha, plan, witness));
     return checks;
   }
@@ -58,7 +120,7 @@ export class Verification {
     const checks = [guard(inspectDiff(root, item.witnessSha!), 'fix', plan.file, witness)];
     if (!typeOnly || item.witnessHash) checks.unshift(unchanged(root, item, plan));
     const total = inspectDiff(root, item.base!);
-    checks.push({ name: 'total diff', ok: total.lines <= 200, detail: `${total.lines} changed lines (limit: 200)` });
+    checks.push(...guardFinalDiff(total.paths, file => inspectDiff(root, item.base!, file), plan.file, witness));
     if (checks.some(check => !check.ok)) return checks;
     if (typeOnly) {
       // Use stdout as-is: trimming original source can change emitted copyright/comments.

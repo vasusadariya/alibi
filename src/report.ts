@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { issueKeys } from './jobs.ts';
@@ -34,7 +34,7 @@ function fixes(items: Item[]): string[] {
       : item.witnessChecks?.find(check => check.name === 'mutants')?.detail ?? 'Witness result not recorded';
     const pr = item.prUrl ? ` — [PR #${item.pr}](${item.prUrl})` : '';
     const closure = unconfirmed.length ? `; closure unconfirmed: ${unconfirmed.map(inline).join(', ')}` : '';
-    return `- ${name} (${keys.map(inline).join(', ')})${pr} — ${inline(proof)}${closure}`;
+    return `- ${name}${item.retryOf ? ' [second pass]' : ''} (${keys.map(inline).join(', ')})${pr} — ${inline(proof)}${closure}`;
   });
 }
 
@@ -67,7 +67,7 @@ function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
       else if (item.disposition === 'blocked') label = 'Blocked';
       let reason = (item.reason ?? 'No reason recorded').split(/\r?\n/, 1)[0].trim();
       if (reason.length > 110) reason = `${reason.slice(0, 107).trimEnd()}…`;
-      jobs.push(`- **${label}:** ${issueKeys(item).map(inline).join(', ')} — ${inline(reason)}`);
+      jobs.push(`- **${label}${item.retryOf ? ' (second pass)' : ''}:** ${issueKeys(item).map(inline).join(', ')} — ${inline(reason)}`);
     } else if (item.status === 'skipped') {
       const reason = item.reason ?? 'No reason recorded';
       const keys = skipped.get(reason) ?? new Set<string>();
@@ -85,6 +85,14 @@ function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
 
 const orNone = (rows: string[]) => rows.length ? rows : ['None.'];
 
+function batteryWarnings(run: Run, ledger: Ledger): string[] {
+  const warnings = ledger.events(run.date, 'battery warning').flatMap(event => {
+    const warning = z.object({ at: z.string(), detail: z.string() }).safeParse(event);
+    return warning.success ? [`- Power warning (${inline(warning.data.at)}): ${inline(warning.data.detail)}`] : [];
+  });
+  return warnings.length ? ['', '## Power warnings', ...warnings] : [];
+}
+
 export function renderReport(run: Run, ledger: Ledger): string {
   const items = ledger.items(run.date);
   const changes = fixes(items);
@@ -96,9 +104,11 @@ export function renderReport(run: Run, ledger: Ledger): string {
     '', '## Merged', ...orNone(changes),
     '', '## Dropped, blocked or carried over', ...orNone(jobs),
     '', '## Skipped issues', ...orNone(skips),
+    ...batteryWarnings(run, ledger),
     '', '## Run totals',
+    ...((run.plannerModel || run.plannerFallback) ? [`- Planner order: ${run.plannerModel && run.plannerFallback ? 'mixed' : run.plannerModel ? 'model ratings' : 'fallback'} (${run.plannerModel ?? 0} model, ${run.plannerFallback ?? 0} fallback)`] : []),
     `- Start: ${new Date(run.start).toISOString()}; end: ${new Date(run.end ?? run.since).toISOString()}`,
-    `- Total: ${duration((run.end ?? run.since) - run.start)}; working: ${duration(run.time.working)}; idle: ${duration(run.time.idle)}; outage wait: ${duration(run.time.outage)}; paused: ${duration(run.time.paused)}`,
+    `- Total: ${duration((run.end ?? run.since) - run.start)}; working: ${duration(run.time.working)}; idle: ${duration(run.time.idle)}; outage wait: ${duration(run.time.outage)}; paused: ${duration(run.time.paused)}; machine asleep or suspended: ${duration(run.suspended ?? 0)}`,
     `- Jobs started: ${run.jobs}; merged: ${changes.length}; Tirion launches: ${run.edits}; recorded Tirion tokens: ${tokens(ledger, run.date)}`,
     `- Open issues: ${run.before ?? 'unknown'} before / ${run.after ?? 'unknown'} at last scan`,
     `- Crashes: ${run.crashes}; resumes: ${run.resumes}; outage waits: ${run.retries}`, '',
@@ -161,12 +171,42 @@ export function finishNight(home: string, ledger: Ledger, run: Run, ports: Repor
   updateDraft(home, ledger, run, ports, emit);
 }
 
-function updateDraft(home: string, ledger: Ledger, run: Run, ports: ReportPorts, emit: Emit): void {
+function nightReview(ledger: Ledger, run: Run): Review {
   const changes = fixes(ledger.items(run.date));
+  return { title: `Alibi night ${run.date}`,
+    body: ledger.clean(['Fixes merged into the night branch:', '', ...(changes.length ? changes : ['None.'])].join('\n')) };
+}
+
+export function finishOffline(home: string, ledger: Ledger, date: string, draft: ReportPorts['draft'], now: number): string {
+  const branch = nightBranch(date);
+  const run = ledger.run(date);
+  if (!run || run.end === undefined || !run.finalized) throw new Error('Expected a finalized run in the ledger');
+  if (run.draft && !run.finishedAt) return run.draft;
+  if (!run.finishedAt && !run.outage && !run.draftNote?.startsWith('Draft PR unavailable:')) {
+    throw new Error('Run does not have a pending draft PR');
+  }
+  const path = join(home, 'runs', date, 'report.md');
+  const report = readFileSync(path, 'utf8');
+  if (!run.draft) {
+    const url = draft(branch, nightReview(ledger, run));
+    if (!url) throw new Error('No diff from main for a draft PR');
+    run.draft = url;
+    run.finishedAt = new Date(now).toISOString();
+    ledger.saveRun(run);
+  }
+  const addition = `**Draft PR:** [Review the draft](${run.draft})\n**Finished:** ${run.finishedAt}\n`;
+  if (!report.includes(addition)) {
+    const temp = `${path}.tmp`;
+    writeFileSync(temp, `${report}${report.endsWith('\n') ? '' : '\n'}\n${addition}`, { mode: 0o600 });
+    renameSync(temp, path);
+  }
+  return run.draft;
+}
+
+function updateDraft(home: string, ledger: Ledger, run: Run, ports: ReportPorts, emit: Emit): void {
   ledger.event(null, 'intent', { name: 'open or update night draft', branch: nightBranch(run.date) });
   try {
-    run.draft = ports.draft(nightBranch(run.date), { title: `Alibi night ${run.date}`,
-      body: ledger.clean(['Fixes merged into the night branch:', '', ...(changes.length ? changes : ['None.'])].join('\n')) });
+    run.draft = ports.draft(nightBranch(run.date), nightReview(ledger, run));
     run.draftNote = run.draft ? undefined : 'No diff from main for a draft PR';
   } catch (error) { run.draftNote = ledger.clean(`Draft PR unavailable: ${message(error)}`); }
   ledger.event(null, 'effect result', { name: 'open or update night draft', url: run.draft, detail: run.draftNote });

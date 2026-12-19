@@ -40,7 +40,7 @@ export class Machine {
   }
   record(event: string, data: Record<string, unknown>): void {
     this.ledger.event(this.item.id, event, data);
-    this.emit(event, { item: this.item.id, ...data });
+    this.emit(event, { item: this.item.id, retryOf: this.item.retryOf, ...data });
   }
   save(update: Partial<Item>): void { this.ledger.save(this.item, update); }
   async effect<T>(name: string, action: () => Promise<T> | T): Promise<T> {
@@ -83,10 +83,10 @@ export class Machine {
     const witnessRetry = stage === 'witness' || coverageOnly;
     const permanent = failed.some(check => check.name === 'emitted JavaScript');
     const advice = permanent ? undefined : failed.some(check => check.detail === 'Tirion permission refused')
-      ? 'Use only file reading and editing tools, with no shell commands.'
+      ? 'Use only file reading and editing tools, with no shell commands. Read only inside this folder; do not open node_modules.'
       : await this.controls.explain?.({ ...verdict, stage: coverageOnly ? 'witness' : stage }, witnessRetry ? witnessPath(this.plan) : this.plan.file);
     const cause = `${stage}: ${failed.map(check => check.name === 'Tirion edit' ? check.detail : check.name).join(', ')}`;
-    if (permanent || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
+    if (permanent || this.item.retryOf || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
     else {
       this.save({ step: witnessRetry ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
         ...(coverageOnly ? { pinBase: this.item.witnessSha, priorFixHead: this.item.fixSha,

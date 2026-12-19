@@ -10,7 +10,7 @@ export const planSchema = z.object({
   file: z.string().min(1), line: z.number().int().positive(), functionName: z.string().min(1),
   risk: z.enum(['low', 'medium', 'high']), preserve: z.string().min(1), message: z.string().min(1).optional(),
   functionId: z.string().min(1).optional(), findings: z.array(issueSchema).min(1).optional(),
-  proof: z.literal('type-only').optional(),
+  proof: z.literal('type-only').optional(), retry: z.literal(true).optional(),
 });
 export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
 export const verdictSchema = z.object({
@@ -41,4 +41,4 @@ const checkedRunId = (date: string) => {
   return date;
 };
 export const nightBranch = (date: string) => `branch-night-${checkedRunId(date)}`;
-export const itemBranch = (plan: Plan, date?: string) => ['alibi/', date ? checkedRunId(date) + '-' : '', plan.itemId].join('');
+export const itemBranch = (plan: Plan, date?: string) => ['alibi/', date ? checkedRunId(date) + '-' : '', plan.itemId, plan.retry ? '-retry' : ''].join('');

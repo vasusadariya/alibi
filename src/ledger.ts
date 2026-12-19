@@ -8,7 +8,7 @@ export const steps = ['prepare', 'pin', 'prove', 'fix', 'recheck', 'gate', 'merg
 export type Step = typeof steps[number];
 export type Item = {
   id: string; issueKey: string; status: Status; step: Step; reworks: number;
-  plan?: Plan; reason?: string; outcome?: Outcome; base?: string;
+  plan?: Plan; reason?: string; retryOf?: string; priorReason?: string; outcome?: Outcome; base?: string;
   witnessSha?: string; witnessHash?: string; existingChecks?: Check[];
   pinBase?: string; priorFixHead?: string; pushedHeads?: string[];
   fixBase?: string; fixBaseBlob?: string; fixBlob?: string; fixSha?: string; pr?: number; gatedSha?: string; analysisId?: string;
@@ -24,7 +24,8 @@ export type Run = Night & {
   queue: string[]; planned?: boolean; batch?: { id: number; jobs: string[] }; revision: number;
   jobs: number; edits: number; crashes: number; resumes: number; retries: number;
   failures?: { cause: string; count: number; last?: string }; before?: number; after?: number;
-  phase: Phase; since: number; time: Record<Phase, number>; draft?: string; draftNote?: string;
+  phase: Phase; since: number; time: Record<Phase, number>; suspended?: number; waitingUntil?: number; power?: 'ac' | 'battery';
+  draft?: string; draftNote?: string; plannerModel?: number; plannerFallback?: number; finishedAt?: string;
   finalized?: boolean; heartbeat?: number; rescan?: boolean; idleUntil?: number; outage?: { name: string; attempt: number; until: number; detail: string };
 };
 
@@ -102,7 +103,7 @@ export class Ledger {
   }
   byIssue(key: string, date?: string): Item | undefined {
     return date ? this.lookup(`SELECT job.data FROM job JOIN job_issue USING(date, id)
-      WHERE date = ? AND issue = ? ORDER BY id LIMIT 1`, date, key)
+      WHERE date = ? AND issue = ? ORDER BY (json_extract(job.data, '$.retryOf') IS NOT NULL) DESC, id LIMIT 1`, date, key)
       : this.lookup('SELECT data FROM item WHERE issue = ?', key);
   }
   private lookup<T = Item>(query: string, ...keys: string[]): T | undefined {

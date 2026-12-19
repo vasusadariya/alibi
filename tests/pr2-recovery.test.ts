@@ -87,7 +87,7 @@ test('a Tirion permission denial is a failed attempt even with an outage classif
 });
 
 for (const service of ['GitHub', 'SonarQube']) {
-  test(`${service} retries at 1, 5 and 15 minutes, and blocks just the job when healthy`, async t => {
+  test(`${service} retries at 1, 5 and 5 minutes, and blocks just the job when healthy`, async t => {
     const f = fakeNight(t);
     const jobs = modelJobs(f.root, 2);
     f.run.maxItems = 2;
@@ -105,7 +105,7 @@ for (const service of ['GitHub', 'SonarQube']) {
     assert.equal(executions, 2);
     const blocked = f.ledger.items(day).find(item => item.disposition === 'blocked');
     assert.match(blocked?.reason ?? '', /step broken/);
-    assert.deepEqual(f.ledger.events(day, 'outage wait').map(event => (event as { minutes: number }).minutes), [1, 5, 15]);
+    assert.deepEqual(f.ledger.events(day, 'outage wait').map(event => (event as { minutes: number }).minutes), [1, 5, 5]);
   });
 }
 
@@ -118,7 +118,7 @@ test('an unhealthy service check leaves the operation waiting, not blocked', asy
     return 'recovered';
   }, () => false), 'recovered');
   assert.equal(f.run.retries, 4);
-  assert.equal(f.run.time.outage, 51 * 60_000);
+  assert.equal(f.run.time.outage, 16 * 60_000);
 });
 
 for (const move of ['head', 'closed'] as const) {

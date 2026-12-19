@@ -5,16 +5,17 @@ export type Diff = { paths: string[]; lines: number; added: string[]; unsafeMode
 const suppression = /NOSONAR|eslint-disable|@ts-ignore|@ts-expect-error|\.(?:skip|only)\b/;
 const configuration = /(?:^|\/)(?:package\.json|[^/]*(?:lock\.(?:json|yaml|yml)|\.lock|\.lockb)|\.github|\.circleci|\.gitlab-ci\.ya?ml|azure-pipelines\.ya?ml|Jenkinsfile|sonar[^/]*\.(?:properties|json|ya?ml|toml))(?:\/|$)/i;
 
-export function inspectDiff(root: string, base: string): Diff {
+export function inspectDiff(root: string, base: string, file?: string): Diff {
   // Normalize the index so a staged change cannot hide behind an unstaged reversal.
   git(root, 'reset', '--mixed', 'HEAD');
   // Include untracked files without committing them. Disable rename heuristics and filters.
   const untracked = git(root, 'ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean);
   if (untracked.length) git(root, '--literal-pathspecs', 'add', '--intent-to-add', '--', ...untracked);
-  const args = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
-  const paths = git(root, ...args, '--name-only', '-z', base, '--').split('\0').filter(Boolean);
-  const counts = git(root, ...args, '--numstat', '-z', base, '--').split('\0').filter(Boolean);
-  const patch = git(root, ...args, '--no-color', '--unified=0', base, '--');
+  const args = ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames'];
+  const files = file ? [file] : [];
+  const paths = git(root, ...args, '--name-only', '-z', base, '--', ...files).split('\0').filter(Boolean);
+  const counts = git(root, ...args, '--numstat', '-z', base, '--', ...files).split('\0').filter(Boolean);
+  const patch = git(root, ...args, '--no-color', '--unified=0', base, '--', ...files);
   const additions: string[] = [];
   let inHunk = false;
   for (const line of patch.split('\n')) {
@@ -30,6 +31,16 @@ export function inspectDiff(root: string, base: string): Diff {
     }, 0),
     unsafeMode: /^(?:old mode |new mode |deleted file mode |new file mode (?!100644$))/m.test(patch),
   };
+}
+
+export function guardFinalDiff(paths: string[], diff: (file: string) => Diff, source: string, witness: string): Check[] {
+  if (paths.some(file => file !== source && file !== witness)) {
+    return [{ name: 'diff scope', ok: false, detail: 'Final diff contains an unexpected file' }];
+  }
+  const checks: Check[] = [];
+  if (paths.includes(source)) checks.push(guard(diff(source), 'fix', source, witness));
+  if (paths.includes(witness)) checks.push(guard(diff(witness), 'pin', witness, witness));
+  return checks;
 }
 
 export function guard(diff: Diff, stage: 'pin' | 'fix', allowed: string, witness: string): Check {
