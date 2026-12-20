@@ -12,7 +12,7 @@ export const planSchema = z.object({
   functionId: z.string().min(1).optional(), findings: z.array(issueSchema).min(1).optional(),
   proof: z.literal('type-only').optional(), retry: z.literal(true).optional(),
 });
-export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string() });
+export const checkSchema = z.object({ name: z.string(), ok: z.boolean(), detail: z.string(), witnessDiagnostic: z.literal(true).optional() });
 export const verdictSchema = z.object({
   itemId: planSchema.shape.itemId, stage: z.enum(['witness', 'fix', 'gate']), ok: z.boolean(),
   checks: z.array(checkSchema).min(1), explanation: z.string(),

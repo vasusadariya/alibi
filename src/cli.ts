@@ -17,11 +17,12 @@ import { terminal } from './model.ts';
 import { localDate } from './night.ts';
 import { nightOptions, realClock } from './night-control.ts';
 import type { NightOptions } from './night-control.ts';
-import { finishNight, finishOffline } from './report.ts';
+import { finishWithReporter, finishOffline, preview } from './report.ts';
 import { preflight } from './preflight.ts';
 import { macPower, requireAC } from './power.ts';
 import { runtime } from './runtime.ts';
-import { launchWorker, supervise } from './supervisor.ts';
+import { launchWorker, nextRunId, supervise } from './supervisor.ts';
+import { drillCommand } from './drill-cli.ts';
 import { checkTirionLock } from './tirion-guard.ts';
 
 function list(jobs: Job[], clean: Clean): void {
@@ -52,11 +53,23 @@ function select(key: string, ledger: Ledger, date: string, sha: string, jobs: Jo
 
 async function main(argv: string[], clean: Clean): Promise<void> {
   const [name, argument, extra] = argv;
+  const home = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
+  if (name === 'drill') {
+    try { await drillCommand(home, fileURLToPath(import.meta.url), argv.slice(1), clean); }
+    catch (error) { console.error('To resume an unfinished night: npm run night'); throw error; }
+    return;
+  }
+  if (name === 'report') {
+    if (!argument || extra) throw new Error('Usage: npm run report -- <runId>');
+    const ledger = new Ledger(join(home, '.alibi', 'ledger.sqlite'), clean, true);
+    try { process.stdout.write(preview(home, argument, ledger)); }
+    finally { ledger.close(); }
+    return;
+  }
   const options = name === 'night' ? nightOptions(argv.slice(1)) : undefined;
   if (!options && (extra || (name === 'issues' ? argument !== undefined && argument !== '--new' : !['item', 'finish'].includes(name ?? '') || !argument))) {
     throw new Error('Usage: npm run night [-- --hours N --max-items N] | npm run issues [-- --new] | npm run item -- <issueKey> | npm run finish -- <runId>');
   }
-  const home = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
   const config = readConfig(home);
   if (options && process.platform === 'darwin') {
     requireAC(macPower());
@@ -77,7 +90,16 @@ async function main(argv: string[], clean: Clean): Promise<void> {
       const ledger = new Ledger(ledgerPath, clean);
       try {
         ledger.bind(config.target, config.project, config.database);
-        if (options) await overnight(config, ledger, folder, options);
+        if (options) {
+          const expected = process.env.ALIBI_DRILL_RUN;
+          if (expected) {
+            const saved = ledger.unfinished();
+            const resuming = process.env.ALIBI_DRILL_RESUME === '1';
+            if (process.env.ALIBI_DRILL_OWNER !== String(process.ppid) || (resuming ? saved?.date !== expected
+              : Boolean(saved) || nextRunId(ledger, localDate()) !== expected)) throw new Error('Drill night ownership changed; start refused');
+          }
+          await overnight(config, ledger, folder, options, Boolean(expected));
+        }
         else if (name === 'finish') {
           const github = new GitHub(config.target);
           console.log(finishOffline(home, ledger, argument!, (branch, review) => github.nightDraft(branch, review, false), Date.now()));
@@ -122,7 +144,7 @@ async function manualItem(ports: ReturnType<typeof runtime>, item: Item, ledger:
     ledger.clean, (event, data) => { ledger.event(item.id, event, data); emit(event, { item: item.id, ...data }); }, file) });
 }
 
-async function overnight(config: Config, ledger: Ledger, folder: string, options: NightOptions): Promise<void> {
+async function overnight(config: Config, ledger: Ledger, folder: string, options: NightOptions, drill: boolean): Promise<void> {
   const github = new GitHub(config.target);
   const controller = new AbortController();
   const stop = () => controller.abort();
@@ -136,12 +158,19 @@ async function overnight(config: Config, ledger: Ledger, folder: string, options
   try {
     await waitForCrew(folder, stopping);
     await supervise(ledger, localDate(), options, {
-      clock: realClock, emit, stop: stopping,
-      work: run => launchWorker(file, run, controller.signal),
-      finish: run => finishNight(config.home, ledger, run, {
-        draft: (branch, review) => github.nightDraft(branch, review), readPR: number => github.view(number),
+      clock: realClock, emit, stop: stopping, stopAfterFinishingSaved: drill,
+      work: run => {
+        if (!run.mainBefore && !run.resumes && !run.crashes) {
+          try { run.mainBefore = github.main(); ledger.saveRun(run); }
+          catch { /* Main confirmation is optional and must not stop the night. */ }
+        }
+        return launchWorker(file, run, controller.signal);
+      },
+      finish: run => finishWithReporter(config.home, ledger, run, {
+        draft: (branch, review) => github.nightDraft(branch, review, false), readPR: number => github.view(number),
+        publish: (branch, review) => github.publishNight(branch, review), main: () => github.main(),
         deleteBranch: (branch, sha) => deleteJobBranch(config.target, branch, sha),
-      }, emit(run.date), Date.now()),
+      }, emit(run.date), Date.now(), omegaCrew(join(folder, 'omega.sqlite'), process.env.ALIBI_MODEL)),
     });
   } finally { awake?.kill(); process.off('SIGINT', stop); process.off('SIGTERM', stop); }
 }

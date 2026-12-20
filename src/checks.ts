@@ -1,5 +1,6 @@
 import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import { checkEnvFiles, childEnv } from './config.ts';
 import type { Config } from './config.ts';
@@ -12,6 +13,14 @@ const radarScripts = z.object({ scripts: z.object({
   test: z.literal('tsx --test --test-concurrency=1 tests/*.test.ts'),
   typecheck: z.literal('tsc --noEmit'),
 }) });
+
+export function hasCompilerDiagnostic(text: string, root: string, witness: string): boolean {
+  const expected = resolve(root, witness);
+  return stripVTControlCharacters(text).split(/\r?\n/).some(line => {
+    const file = /^\s*(.+?)(?:\(\d+,\d+\):|:\d+:\d+\s+-)\s+error TS\d+:/.exec(line)?.[1];
+    return file !== undefined && resolve(root, file) === expected;
+  });
+}
 
 export class Checks {
   readonly config: Config;
@@ -53,10 +62,12 @@ export class Checks {
     if (lcov) name = 'coverage tests';
     return { name, ok: !failed, detail, caught: failed };
   }
-  typecheck(root: string): Check {
+  typecheck(root: string, witness?: string): Check {
     radarScripts.parse(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')));
     const result = command('npm', ['run', 'typecheck'], root, this.env(root));
     const ok = result.code === 0;
-    return { name: 'typecheck', ok, detail: ok ? 'Typecheck passed' : evidence(compilerFailure(result), this.clean, root) };
+    const failure = compilerFailure(result);
+    return { name: 'typecheck', ok, detail: ok ? 'Typecheck passed' : evidence(failure, this.clean, root),
+      ...(!ok && witness && hasCompilerDiagnostic(failure, root, witness) ? { witnessDiagnostic: true } : {}) };
   }
 }

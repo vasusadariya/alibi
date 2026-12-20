@@ -1,16 +1,23 @@
+import { spawnSync } from 'node:child_process';
 import { lstatSync, readlinkSync, symlinkSync, unlinkSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 function alive(pid: number, group = false): boolean {
   if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('Invalid Alibi lock PID');
-  try { process.kill(group ? -pid : pid, 0); return true; } catch (error) {
+  try { process.kill(group ? -pid : pid, 0); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
     if ((error as NodeJS.ErrnoException).code === 'EPERM') return true;
     throw error;
   }
+  if (!group) return true;
+  // A killed group can retain zombies until the OS reaps them. They cannot use the test DB.
+  const ps = spawnSync('/bin/ps', ['-ax', '-o', 'pgid=', '-o', 'stat='], { encoding: 'utf8', timeout: 2000 });
+  if (ps.error || ps.status !== 0) return true; // Fail closed if identity inspection is unavailable.
+  const members = ps.stdout.trim().split('\n').map(row => row.trim().split(/\s+/)).filter(([pgid]) => Number(pgid) === pid);
+  return members.length === 0 || members.some(([, state]) => !state?.startsWith('Z'));
 }
 
-function owner(path: string): number | undefined {
+export function lockOwner(path: string): number | undefined {
   try {
     if (!lstatSync(path).isSymbolicLink()) throw new Error('Invalid Alibi lock file');
     return Number(readlinkSync(path));
@@ -24,7 +31,7 @@ export function claimLock(database: string, path: string, group = false): () => 
   const db = new DatabaseSync(database);
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
-    const pid = owner(path);
+    const pid = lockOwner(path);
     if (pid !== undefined) {
       if (alive(pid, group)) throw new Error(`Alibi is already running (PID ${pid})`);
       unlinkSync(path);
@@ -32,11 +39,11 @@ export function claimLock(database: string, path: string, group = false): () => 
     symlinkSync(String(process.pid), path);
     db.exec('COMMIT');
   } finally { db.close(); }
-  return () => { if (owner(path) === process.pid) unlinkSync(path); };
+  return () => { if (lockOwner(path) === process.pid) unlinkSync(path); };
 }
 
 export function ownsRunLock(path: string, pid: number): boolean {
-  return owner(path) === pid && alive(pid);
+  return lockOwner(path) === pid && alive(pid);
 }
 
 export const processGroupAlive = (pid: number): boolean => alive(pid, true);
@@ -44,7 +51,7 @@ export const processGroupAlive = (pid: number): boolean => alive(pid, true);
 export class TestBusy extends Error {}
 
 export function checkTestLock(path: string): void {
-  const pid = owner(path);
+  const pid = lockOwner(path);
   if (pid === undefined) return;
   if (alive(pid, true)) throw new TestBusy(`A previous Alibi test process is still running (PID ${pid})`);
   // Only claimLock reclaims stale owners, under the SQLite transaction.

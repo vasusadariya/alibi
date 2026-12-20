@@ -69,7 +69,12 @@ test('prove checks the existing suite coverage and rejects a VM witness before r
   const f = fakeNight(t);
   const [job] = makeJobs(f.root, [finding('a')]);
   let calls = 0;
-  const runner = { async tests(_root: string, witness?: string, lcov?: string) {
+  const runner = {
+    typecheck(_root: string, witness?: string) {
+      assert.equal(witness, witnessPath(job.plan!));
+      return { ok: false, name: 'typecheck', detail: 'TS2322: wrong type', witnessDiagnostic: true as const };
+    },
+    async tests(_root: string, witness?: string, lcov?: string) {
     calls++;
     assert.equal(witness, undefined);
     writeFileSync(lcov!, 'SF:copy.ts\nDA:2,4\nend_of_record\n');
@@ -85,6 +90,8 @@ test('prove checks the existing suite coverage and rejects a VM witness before r
   assert.equal((await verifier.prove(f.root, 'base', job.plan!, witness))[0].name, 'real source');
   writeFileSync(join(f.root, witness), 'const copied = (x: number) => { if (x > 0 && x < 5) return 1; return x === 0 ? 2 : 3; };');
   assert.equal((await verifier.prove(f.root, 'base', job.plan!, witness))[0].name, 'real source');
+  writeFileSync(join(f.root, witness), 'const witness = true;');
+  assert.deepEqual((await verifier.prove(f.root, 'base', job.plan!, witness)).map(check => check.name), ['typecheck']);
   assert.equal(calls, 1);
 });
 

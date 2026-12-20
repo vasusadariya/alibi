@@ -10,7 +10,8 @@ export type WorkerExit = 'stopped' | 'deadline' | 'crashed';
 type Ports = {
   clock: Clock; emit(date: string): Emit; stop(): boolean;
   work(run: Run): Promise<WorkerExit>;
-  finish(run: Run): void;
+  finish(run: Run): void | Promise<void>;
+  stopAfterFinishingSaved?: boolean;
 };
 
 export async function supervise(ledger: Ledger, today: string, options: NightOptions, ports: Ports): Promise<void> {
@@ -18,7 +19,8 @@ export async function supervise(ledger: Ledger, today: string, options: NightOpt
   if (run && (run.end !== undefined || run.stop || (run.date.slice(0, 10) < today && ports.clock.now() >= run.deadline))) {
     pauseInterruptedWork(run, ports.clock.now());
     run.stop ??= 'Older night window expired';
-    ports.finish(run);
+    await ports.finish(run);
+    if (ports.stopAfterFinishingSaved) return;
     run = undefined;
   }
   const existing = run;
@@ -81,7 +83,7 @@ async function drive(ledger: Ledger, run: Run, ports: Ports, emit: Emit): Promis
   ledger.saveRun(run);
   ledger.event(run.active ?? null, 'night end', { detail: run.stop });
   emit('night end', { detail: run.stop });
-  ports.finish(run);
+  await ports.finish(run);
 }
 
 function stopReason(run: Run, ports: Ports): string | undefined {

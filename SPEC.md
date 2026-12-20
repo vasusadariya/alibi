@@ -22,7 +22,7 @@ This file is the source of truth. Tirion writes the code from it. If something h
 | Planner | Omega agent (model) | Orders tonight's issues by value and risk, and says what to preserve | `PlanItem[]` |
 | Fixer | Tirion, as an Omega subagent | Writes the witness test, then the fix | A diff |
 | Verifier | Omega tools (code), plus a model for wording | Runs every check, and explains a rejection so the Fixer can act on it | `Verdict` |
-| Reporter | Omega agent (model) | Writes the Morning Report from the ledger | `report.md` |
+| Reporter | Omega agent (model) | Suggests opening prose and review priorities after the night finishes | Validated JSON or fixed text |
 
 Validate every handoff against a schema, save it in the ledger and write it to the run log. Reject a plan that names an issue that does not exist.
 
@@ -45,11 +45,11 @@ Put Alibi's worktrees in `WORKTREE_DIR`, a folder next to `TARGET_REPO`, outside
 
 1. **prepare**: create a worktree on branch `alibi/<date>-<itemId>` (append exactly `-retry` for a second pass) from the current night branch. The night branch is named `branch-night-<date>`; section 6 explains why that name matters.
 2. **pin**: Tirion writes a witness test in `tests/alibi-<itemId>.test.ts` that records current behaviour. Keep it directly in `tests/`, because Radar's test command does not look in subfolders. Skip this if existing tests already pass step 3.
-3. **prove**: the Verifier checks the witness:
+3. **prove**: the Verifier checks the witness. Run the target typecheck for a new or revised witness and send failures to `pin` before proceeding:
    - it passes 3 times in a row on the old code, with coverage hits inside the flagged function in its real file; use the existing test run's coverage when no witness is needed. Import the real module, exercise private functions through exported callers, and reject copied implementations. Type-only jobs are exempt.
    - it fails when the code is broken on purpose: make up to 8 mutants inside the flagged function, need at least 3, and the tests must catch at least 80%
 4. **fix**: Tirion fixes the issue without touching the witness.
-5. **recheck**: the witness file's hash is unchanged, the full test suite and typecheck pass, the mutation check still passes, and the diff guard passes (section 4).
+5. **recheck**: the witness file's hash is unchanged, the full test suite and typecheck pass, the mutation check still passes, and the diff guard passes (section 4). Report each guard once. A compiler diagnostic in this job's witness returns to `pin` within the existing rework limit; re-prove the witness against old code before redoing the fix.
 6. **gate**: commit, push, open a **draft** PR into the night branch, scan it, and read the gate.
 7. **merge**: if the gate is `OK`, remove any `alibi-rejected` label, mark the PR ready and squash-merge it into the night branch with `gh pr merge --squash --match-head-commit <sha>`, where `<sha>` is the scanned commit. If the head moved, stop without merging or spending a rework. Leave exact gate failures as drafts labelled `alibi-rejected`.
 8. **close**: record the result and remove the worktree.
@@ -166,16 +166,11 @@ Write the intent to the ledger before each effect and the result after it.
 
 Log every step start and end, handoff, retry, gate result, restart, resume and brake. Redact anything that looks like a token. Keep `runs/` eligible for submission as evidence; do not git-ignore it.
 
-`runs/<date>/report.md` must fit on one screen:
-1. **Needs you**: the one night-branch PR to review, plus anything uncertain
-2. **Merged**: issue, PR link, and its alibi ("caught 7 of 8 breaks")
-3. **Dropped, blocked, and carried-over jobs**, listed individually; skipped issues grouped by reason with a count
-4. **What went wrong**: crashes, resumes, retries
-5. **Numbers**: jobs, Tirion runs, tokens, issues before and after, start and end times, total duration, and non-overlapping working, idle, outage-wait and machine suspension time.
+`runs/<date>/report.md` opens with the headline, merged and dropped counts, open issues before and after, confirmation that main was not changed only if verified, **Needs you** with the night draft link, summary, and up to three review priorities. Share this opening with the draft PR. Follow it with fixes grouped by kind (file, PR and proof), drops grouped by reason with code-written next steps, a timeline (working, idle, outage, asleep, battery, crashes and recoveries), and verification instructions. Collapse long lists with `<details>` and use the filename for anonymous functions.
 
-Slice 2 writes this report atomically from the ledger without a model. Create or update one draft night-to-`main` PR listing the merged fixes; never merge it. If no diff or an outage prevents opening the draft, still write the report and record why. After connectivity returns, `npm run finish -- <runId>` may open or reuse that missing draft and atomically add only its link and a finish timestamp to the existing report. It must preserve the recorded run times and never write to `run.jsonl`. Redact `GEMINI_API_KEY` and never pass it to Tirion.
+Atomically write the complete fixed-text report and open or reuse the night-to-`main` draft before calling Reporter; never merge that draft. Reporter gets ledger facts and at most 60 seconds total. It returns only a JSON headline, a summary of two to four sentences, and up to three known PR references with one sentence each. Reject prose containing digits or claiming success if nothing merged. Retry once, then use fixed text. Persist the validated handoff and origin before publishing; reuse it on restart and reconcile the draft body before editing. Code owns all numbers, links, results and proofs. Log the handoff and identify the prose origin in the report. Reporter failures cannot prevent finalization.
 
-Code fills in every number and link from the ledger. The model writes only the opening summary and wording. Use a light case-file tone, such as "Case closed: 9. Alibi didn't hold: 3." Also send the report to a Discord webhook if `DISCORD_WEBHOOK_URL` is set.
+Never rewrite historical runs to upgrade their layout. `npm run report -- <runId>` previews the new layout from the ledger on stdout with fixed text and no model or GitHub calls. Preserve the existing `finish` missing-draft recovery and recorded times, without writing to `run.jsonl`. Redact `GEMINI_API_KEY` and never pass it to Tirion. Send the report to Discord if `DISCORD_WEBHOOK_URL` is set.
 
 ## 10. Project setup
 
@@ -200,12 +195,9 @@ Suggested files: `src/cli.ts`, `config.ts`, `ledger.ts`, `log.ts`, `git.ts`, `so
 
 ## 11. Pull-the-plug drill
 
-`npm run drill` sends `SIGKILL` at three points on a real item: during a Tirion edit, after the gate but before the merge, and while writing the report. After each restart it checks that:
-- no finished step ran again
-- there is exactly one branch, one PR and one merge for the item
-- the run log shows the kill and the resume
+`npm run drill -- --hours 1 --max-items 3` refuses an unfinished night, then starts the normal night command. Trigger once per point from saved ledger events: a running Tirion edit, a running SonarQube gate, and saved merge intent. Verify ownership, start time and command line for the launched supervisor, worker group and registered Tirion/test groups; send `SIGKILL` to the supervisor first and the rest immediately after. Never signal by process name. Confirm exit, observe GitHub merge state before the merge-point restart, then wait a few seconds and resume using the normal command. On failure or Ctrl-C print `npm run night` for recovery.
 
-Save the output in `runs/drill/`.
+Write only `runs/drill/<runId>.md` from the drill itself. Record kill time, interrupted activity, recovery duration, and missing points as `not reached`. Audit at most one PR per job branch, exactly one squash commit per merged PR, terminal jobs, unchanged main, and no replay of a step saved as finished. Show any replay of interrupted steps separately. Do not write to `run.jsonl` from the drill.
 
 ## 12. Done means
 

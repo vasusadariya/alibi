@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { checkEnvFiles, localDatabase, readConfig, redact } from '../src/config.ts';
+import { hasCompilerDiagnostic } from '../src/checks.ts';
 import { squashArgs } from '../src/github.ts';
 import { guard } from '../src/guard.ts';
 import type { Diff } from '../src/guard.ts';
@@ -26,6 +27,15 @@ function temp(t: TestContext): string {
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }
+
+test('compiler routing checks diagnostic locations, not mentions in error text', () => {
+  for (const file of [witness, `./${witness}`, `/target/${witness}`]) {
+    assert.ok(hasCompilerDiagnostic(`${file}(23,3): error TS2322: Wrong type`, '/target', witness));
+  }
+  assert.ok(hasCompilerDiagnostic(`\x1b[96m${witness}\x1b[0m:23:3 - error TS2322: Wrong type`, '/target', witness));
+  assert.ok(!hasCompilerDiagnostic(`src/file.ts(23,3): error TS2322: Wrong type in ${witness}`, '/target', witness));
+  assert.ok(!hasCompilerDiagnostic(`/other/${witness}(23,3): error TS2322: Wrong type`, '/target', witness));
+});
 
 test('diff guard accepts only matching, narrow changes within 200 lines', () => {
   assert.ok(pin(diff([witness])).ok);

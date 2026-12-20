@@ -93,10 +93,18 @@ export class NightControl {
     if (!power) return;
     const previous = this.state.power;
     this.state.power = power.source;
+    if (power.source === 'ac' && !previous) this.state.batteryMs ??= 0;
     if (power.source === 'battery' && previous !== 'battery') {
+      this.state.batterySince = this.clock.now();
       this.record('battery warning', { charge: power.charge, at: new Date(this.clock.now()).toISOString(),
         detail: `Mac switched to battery (${power.charge === undefined ? 'charge unknown' : `${power.charge}%`})` });
-    } else if (previous !== power.source) this.save();
+    } else if (previous !== power.source) {
+      if (this.state.batterySince !== undefined) {
+        this.state.batteryMs = (this.state.batteryMs ?? 0) + Math.max(0, this.clock.now() - this.state.batterySince);
+        this.state.batterySince = undefined;
+      }
+      this.save();
+    }
   }
 
   settleWait(): boolean {
