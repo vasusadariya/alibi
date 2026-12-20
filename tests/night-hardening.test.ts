@@ -145,7 +145,8 @@ test('finish only appends the PR link and timestamp, and leaves historical event
   assert.equal(finishOffline(root, ledger, run.date, open, f.clock.now()), 'https://example.test/pr/1');
   const updated = readFileSync(report, 'utf8');
   assert.ok(updated.startsWith(original));
-  assert.match(updated, /Draft PR:.*example\.test\/pr\/1.*\n\*\*Finished:/);
+  assert.match(updated, /Draft PR:.*example\.test\/pr\/1.*\n\*\*Finished:.*\b(?:AM|PM)\b/);
+  assert.doesNotMatch(updated.slice(original.length), /\d{4}-\d{2}-\d{2}T/);
   finishOffline(root, ledger, run.date, open, f.clock.now() + 2000);
   assert.equal(readFileSync(report, 'utf8'), updated);
   assert.equal(readFileSync(log, 'utf8'), '{"event":"night end"}\n');

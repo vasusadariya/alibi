@@ -11,6 +11,7 @@ import { switchPhase } from './night-control.ts';
 import type { Review } from './pr-review.ts';
 import type { Ask } from './crew.ts';
 import { reporter } from './reporter.ts';
+import { droppedCount, merged, rankedPRs, reviewShortlistSize, ruleHeading, typeOnly } from './report-facts.ts';
 
 export type ReportPorts = {
   draft(branch: string, review: Review): string | undefined;
@@ -26,10 +27,18 @@ function duration(ms: number): string {
 }
 
 const inline = (value: string) => value.replace(/[\r\n]+/g, ' ').replace(/[\\<>[\]`@]/g, String.raw`\$&`);
-const merged = (items: Item[]) => items.filter(item => item.status === 'merged');
+export function localTime(at: number, previous?: number, timeZone?: string): string {
+  const date = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone });
+  const day = date.format(at);
+  const clock = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZoneName: 'short', timeZone });
+  const time = clock.formatToParts(at).map(part => part.type === 'dayPeriod' ? part.value.toUpperCase() : part.value)
+    .join('').replace(/\s+/g, ' ');
+  return previous === undefined || date.format(previous) !== day ? `${day}, ${time}` : time;
+}
 
 function fixes(items: Item[]): string[] {
-  const groups = new Map<string, string[]>();
+  const groups = new Map<string, { heading: string; rows: string[] }>();
+  const types: string[] = [];
   for (const item of merged(items)) {
     const keys = issueKeys(item);
     const unconfirmed = keys.filter(key => (item.closures?.[key] ?? item.issueClosed) !== true);
@@ -42,11 +51,17 @@ function fixes(items: Item[]): string[] {
       : item.witnessChecks?.find(check => check.name === 'mutants')?.detail.replace(/^(\d+ of \d+) caught.*$/, 'The tests caught $1 deliberate breaks') ?? 'Witness result not recorded';
     const pr = item.prUrl ? ` — [PR #${item.pr}](${item.prUrl})` : '';
     const closure = unconfirmed.length ? `; closure unconfirmed: ${unconfirmed.map(inline).join(', ')}` : '';
-    const rows = groups.get(kind) ?? [];
-    rows.push(`- ${name}${item.retryOf ? ' [second pass]' : ''} (${keys.map(inline).join(', ')})${pr} — ${inline(proof)}${closure}`);
-    groups.set(kind, rows);
+    const row = `- ${name}${item.retryOf ? ' [second pass]' : ''} (${keys.map(inline).join(', ')})${pr} — ${inline(proof)}${closure}`;
+    if (typeOnly(item)) types.push(row);
+    else {
+      const group = groups.get(kind) ?? { heading: ruleHeading(item), rows: [] };
+      group.rows.push(row);
+      groups.set(kind, group);
+    }
   }
-  return [...groups].sort(([a], [b]) => a.localeCompare(b)).flatMap(([kind, rows]) => [`### ${inline(kind)}`, ...rows, '']);
+  return [...[...groups.values()].sort((a, b) => a.heading.localeCompare(b.heading))
+    .flatMap(({ heading, rows }) => [`### ${inline(heading)}`, ...rows, '']),
+  ...(types.length ? [`### Type-only fixes (${types.length})`, ...types, ''] : [])];
 }
 
 function tokens(ledger: Ledger, date: string): number {
@@ -125,38 +140,61 @@ const orNone = (rows: string[]) => rows.length ? rows : ['None.'];
 const section = (title: string, rows: string[], collapse: boolean) => collapse
   ? ['', `<details><summary>${title}</summary>`, '', ...orNone(rows), '', '</details>'] : ['', `## ${title}`, ...orNone(rows)];
 
+function fallbackSummary(run: Run, count: number): string[] {
+  const summary = [count ? 'Verified fixes landed on the night branch.' : 'No fixes landed overnight.'];
+  const endedDuringOutage = /^Night window ended during outage\b/i.test(run.stop ?? '');
+  if (endedDuringOutage) summary.push('The night window ended during a service outage.');
+  else {
+    if (run.stop && !/^(?:Night window ended|Older night window expired|Window ended|Deadline)$/i.test(run.stop)) {
+      const stop = run.stop.split(/[:\r\n]/, 1)[0].replace(/[.!?]+$/, '');
+      summary.push(`Stop reason: ${stop}.`);
+    }
+    if (run.outage || run.retries || run.time.outage) {
+      summary.push(run.outage ? 'A service outage was still outstanding when the report was written.' : 'A service outage interrupted the run.');
+    }
+  }
+  if (run.crashes) summary.push(`The worker crashed ${run.crashes} ${run.crashes === 1 ? 'time' : 'times'}.`);
+  if (summary.length === 1) summary.push(count ? 'Review the evidence before accepting the changes.' : 'Check the recorded outcomes before taking another pass.');
+  return summary;
+}
+
 export function reportOpening(run: Run, items: Item[]): string[] {
   const landed = merged(items);
   const answer = run.reporter?.answer;
-  const headline = answer?.headline ?? (landed.length ? 'Fixes ready for review' : 'No fixes landed overnight');
+  const dropped = droppedCount(items);
+  const headline = answer?.headline ?? `${landed.length} ${landed.length === 1 ? 'fix' : 'fixes'} ready for review, ${dropped} dropped`;
   const draft = run.draft ? `[Review the draft](${run.draft})` : inline(run.draftNote ?? 'Draft PR not yet reconciled');
-  const summary = answer?.summary ?? (landed.length
-    ? ['Verified fixes landed on the night branch.', 'Review the evidence before accepting the changes.']
-    : ['No fixes landed overnight.', 'Check the recorded outcomes before taking another pass.']);
-  const priorities = answer?.priorities ?? landed.filter(item => item.pr && item.prUrl).slice(0, 3)
-    .map(item => ({ pr: item.pr!, why: 'Review the fix and its proof.' }));
-  return [`# ${inline(headline)}`, '',
-    `**Merged:** ${landed.length} · **Dropped:** ${items.filter(item => item.status === 'dropped' && item.disposition !== 'blocked').length} · **Open issues:** ${run.before ?? 'unknown'} before / ${run.after ?? 'unknown'} after${run.mainUnchanged === true ? ' · main was not changed' : ''}`,
-    '', `**Needs you:** ${draft}`, '', summary.map(inline).join(' '), '', '### Review first',
-    ...orNone(priorities.flatMap(({ pr, why }) => {
-      const item = items.find(row => row.pr === pr && row.prUrl);
-      return item ? [`- [PR #${pr}](${item.prUrl}) — ${inline(why)}`] : [];
-    }))];
-}
-
-function batteryWarnings(run: Run, ledger: Ledger): string[] {
-  const warnings = ledger.events(run.date, 'battery warning').flatMap(event => {
-    const warning = z.object({ at: z.string(), detail: z.string() }).safeParse(event);
-    return warning.success ? [`- Power warning (${inline(warning.data.at)}): ${inline(warning.data.detail)}`] : [];
+  const summary = answer?.summary ?? fallbackSummary(run, landed.length);
+  const shortlist = rankedPRs(items).slice(0, reviewShortlistSize);
+  const priorities = answer?.priorities.flatMap(({ pr, why }) => {
+    const entry = shortlist.find(candidate => candidate.pr === pr);
+    return entry ? [{ ...entry, note: why }] : [];
   });
-  return warnings;
+  const review = priorities ?? shortlist.slice(0, 3).map(entry => ({ ...entry, note: undefined }));
+  return [`# ${inline(headline)}`, '',
+    `**Merged:** ${landed.length} · **Dropped:** ${dropped} · **Open issues:** ${run.before ?? 'unknown'} before / ${run.after ?? 'unknown'} after${run.mainUnchanged === true ? ' · main was not changed' : ''}`,
+    '', `**Needs you:** ${draft}`, '', summary.map(inline).join(' '), '', '### Review first',
+    ...orNone(review.map(({ pr, url, why, note }) => `- [PR #${pr}](${url}) — ${inline(why)}.${note ? ` ${inline(note)}` : ''}`))];
 }
 
-export function renderReport(run: Run, ledger: Ledger): string {
+function batteryWarnings(run: Run, ledger: Ledger, timeZone?: string): string[] {
+  let previous = run.start;
+  return ledger.events(run.date, 'battery warning').flatMap(event => {
+    const warning = z.object({ at: z.string(), detail: z.string() }).safeParse(event);
+    if (!warning.success) return [];
+    const at = Date.parse(warning.data.at);
+    if (!Number.isFinite(at)) return [];
+    const label = localTime(at, previous, timeZone);
+    previous = at;
+    return [`- Power warning (${label}): ${inline(warning.data.detail)}`];
+  });
+}
+
+export function renderReport(run: Run, ledger: Ledger, timeZone?: string): string {
   const items = ledger.items(run.date);
   const changes = fixes(items);
   const { jobs, skips } = otherOutcomes(items);
-  const warnings = batteryWarnings(run, ledger);
+  const warnings = batteryWarnings(run, ledger, timeZone);
   const battery = run.batteryMs === undefined && run.batterySince === undefined ? 'not recorded'
     : duration((run.batteryMs ?? 0) + (run.batterySince === undefined ? 0 : (run.end ?? run.since) - run.batterySince));
   return [...reportOpening(run, items),
@@ -167,7 +205,7 @@ export function renderReport(run: Run, ledger: Ledger): string {
     `- ${run.date} · Stop: ${inline(run.stop ?? 'Unknown')}`,
     ...(run.outage ? [`- Outstanding outage: ${inline(run.outage.detail)}`] : []),
     ...((run.plannerModel || run.plannerFallback) ? [`- Planner order: ${run.plannerModel && run.plannerFallback ? 'mixed' : run.plannerModel ? 'model ratings' : 'fallback'} (${run.plannerModel ?? 0} model, ${run.plannerFallback ?? 0} fallback)`] : []),
-    `- Start: ${new Date(run.start).toISOString()}; end: ${new Date(run.end ?? run.since).toISOString()}`,
+    `- Start: ${localTime(run.start, undefined, timeZone)}; end: ${localTime(run.end ?? run.since, run.start, timeZone)}`,
     `- Total: ${duration((run.end ?? run.since) - run.start)}; working: ${duration(run.time.working)}; idle: ${duration(run.time.idle)}; outage wait: ${duration(run.time.outage)}; paused: ${duration(run.time.paused)}; machine asleep or suspended: ${duration(run.suspended ?? 0)}`,
     `- Jobs started: ${run.jobs}; merged: ${merged(items).length}; Tirion launches: ${run.edits}; recorded Tirion tokens: ${tokens(ledger, run.date)}`,
     `- Battery time: ${battery}; Crashes: ${run.crashes}; recoveries: ${run.resumes}; outage waits: ${run.retries}`,
@@ -267,8 +305,9 @@ export function finishOffline(home: string, ledger: Ledger, date: string, draft:
     run.finishedAt = new Date(now).toISOString();
     ledger.saveRun(run);
   }
-  const addition = `**Draft PR:** [Review the draft](${run.draft})\n**Finished:** ${run.finishedAt}\n`;
-  if (!report.includes(addition)) {
+  const draftLine = `**Draft PR:** [Review the draft](${run.draft})\n`;
+  const addition = `${draftLine}**Finished:** ${localTime(Date.parse(run.finishedAt!))}\n`;
+  if (!report.includes(`${draftLine}**Finished:** `)) {
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${report}${report.endsWith('\n') ? '' : '\n'}\n${addition}`, { mode: 0o600 });
     renameSync(temp, path);

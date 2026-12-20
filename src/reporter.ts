@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Ask } from './crew.ts';
 import type { Item, Run } from './ledger.ts';
 import type { Clean, Emit } from './log.ts';
+import { droppedCount, merged, rankedPRs, reviewShortlistSize } from './report-facts.ts';
 
 const prose = z.string().trim().min(1).max(280).refine(text =>
   !/[\p{N}\p{Cc}\p{Cf}<>\[\]`@*_\\#]|(?:https?:|www\.)/iu.test(text));
@@ -32,11 +33,11 @@ export function validateReporter(text: string, known: Set<number>, hasMerges: bo
 
 export async function reporter(run: Run, items: Item[], ask: Ask, clean: Clean, event: Emit,
   limit = 60_000): Promise<NonNullable<Run['reporter']>> {
-  const prs = items.filter(item => item.pr && item.prUrl).map(item => ({ pr: item.pr!, status: item.status,
-    kind: item.plan?.rule, file: item.plan?.file }));
-  const merges = items.filter(item => item.status === 'merged').length;
-  const facts = { merges, dropped: items.filter(item => item.status === 'dropped').length, before: run.before,
-    after: run.after, prs, ...(!merges ? { allowedProse: noMergeProse } : {}) };
+  const prs = rankedPRs(items).slice(0, reviewShortlistSize).map(({ url: _url, ...entry }) => entry);
+  const merges = merged(items).length;
+  const facts = { merges, dropped: droppedCount(items), before: run.before, after: run.after,
+    stop: run.stop, outage: Boolean(run.outage || run.retries || run.time.outage), crashes: run.crashes,
+    prs, ...(!merges ? { allowedProse: noMergeProse } : {}) };
   const input = clean(JSON.stringify(facts));
   let problem: string | undefined;
   const end = Date.now() + limit;
