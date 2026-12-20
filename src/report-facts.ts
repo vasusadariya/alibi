@@ -41,7 +41,7 @@ function changedLines(item: Item): number | undefined {
     const match = /\((\d+) changed lines\)$/.exec(check.detail);
     if (match) counts.set(check.name, Number(match[1]));
   }
-  if (counts.size) return [...counts.values()].reduce((a, b) => a + b);
+  if (counts.size) return [...counts.values()].reduce((a, b) => a + b, 0);
 }
 
 const riskOrder = { low: 1, medium: 2, high: 3 };

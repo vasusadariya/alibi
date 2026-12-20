@@ -8,18 +8,37 @@ import { message } from './log.ts';
 export type ProcessRow = { pid: number; parent: number; group: number; start: string; state: string; command: string };
 export type ProcessTable = Map<number, ProcessRow>;
 
+export function parseProcessTable(output: string): ProcessTable {
+  const table: ProcessTable = new Map();
+  for (const line of output.trimEnd().split('\n')) {
+    let cursor = 0;
+    const field = () => {
+      while (cursor < line.length && /\s/.test(line[cursor])) cursor++;
+      const start = cursor;
+      while (cursor < line.length && !/\s/.test(line[cursor])) cursor++;
+      return { start, end: cursor, value: line.slice(start, cursor) };
+    };
+    const pid = field().value, parent = field().value, group = field().value;
+    const weekday = field(), month = field(), day = field(), time = field(), year = field();
+    const state = field().value;
+    while (cursor < line.length && /\s/.test(line[cursor])) cursor++;
+    const command = line.slice(cursor);
+    if (![pid, parent, group].every(value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) ||
+        !/^\d+$/.test(day.value) || !weekday.value || !month.value ||
+        !/^\d\d:\d\d:\d\d$/.test(time.value) || !/^\d{4}$/.test(year.value) || !state || !command || /[\r\u2028\u2029]/.test(command)) {
+      throw new Error('Unexpected ps row; refusing to signal processes');
+    }
+    const start = line.slice(weekday.start, year.end);
+    if (!state.startsWith('Z')) table.set(+pid, { pid: +pid, parent: +parent, group: +group, start, state, command });
+  }
+  return table;
+}
+
 export function processes(): ProcessTable {
   const result = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,ppid=,pgid=,lstart=,stat=,command='],
     { encoding: 'utf8', timeout: 2_000, env: { ...process.env, LC_ALL: 'C' } });
   if (result.error || result.status !== 0) throw new Error('Cannot verify process identities with ps');
-  const table: ProcessTable = new Map();
-  for (const line of result.stdout.trimEnd().split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d\d:\d\d:\d\d\s+\d{4})\s+(\S+)\s+(.+)$/.exec(line);
-    if (!match) throw new Error('Unexpected ps row; refusing to signal processes');
-    const [, pid, parent, group, start, state, command] = match;
-    if (!state.startsWith('Z')) table.set(+pid, { pid: +pid, parent: +parent, group: +group, start, state, command });
-  }
-  return table;
+  return parseProcessTable(result.stdout);
 }
 
 const same = (a: ProcessRow | undefined, b: ProcessRow) => a?.pid === b.pid && a.start === b.start && a.command === b.command;

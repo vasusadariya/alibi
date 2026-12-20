@@ -116,9 +116,24 @@ function otherOutcomes(items: Item[]): { jobs: string[]; skips: string[] } {
   return { jobs, skips };
 }
 
-function dropKind(reason: string): string {
+function hasCaughtCount(reason: string): boolean {
+  const text = reason.toLowerCase();
+  const digitStart = (end: number) => {
+    let at = end;
+    while (at > 0 && text.charCodeAt(at - 1) >= 48 && text.charCodeAt(at - 1) <= 57) at--;
+    return at;
+  };
+  for (let end = text.indexOf(' caught'); end !== -1; end = text.indexOf(' caught', end + 7)) {
+    const total = digitStart(end);
+    const separator = total - 4;
+    if (total < end && separator > 0 && text.slice(separator, total) === ' of ' && digitStart(separator) < separator) return true;
+  }
+  return false;
+}
+
+export function dropKind(reason: string): string {
   if (/\b(?:typecheck|compiler)\b/i.test(reason)) return 'Typecheck failed';
-  if (/\b(?:witness|mutants?|tests?)\b|\d+ of \d+ caught/i.test(reason)) return 'Behavior proof did not pass';
+  if (/\b(?:witness|mutants?|tests?)\b/i.test(reason) || hasCaughtCount(reason)) return 'Behavior proof did not pass';
   if (/\b(?:gate|sonar)\b/i.test(reason)) return 'Quality gate failed';
   if (/\b(?:outage|unavailable|blocked|timed out)\b/i.test(reason)) return 'Service unavailable';
   if (/\b(?:diff|changed lines)\b/i.test(reason)) return 'Diff did not meet the edit rules';
@@ -140,13 +155,20 @@ const orNone = (rows: string[]) => rows.length ? rows : ['None.'];
 const section = (title: string, rows: string[], collapse: boolean) => collapse
   ? ['', `<details><summary>${title}</summary>`, '', ...orNone(rows), '', '</details>'] : ['', `## ${title}`, ...orNone(rows)];
 
+export function stopSummary(reason: string): string {
+  const first = reason.split(/[:\r\n]/, 1)[0];
+  let end = first.length;
+  while (end > 0 && '.!?'.includes(first[end - 1])) end--;
+  return first.slice(0, end);
+}
+
 function fallbackSummary(run: Run, count: number): string[] {
   const summary = [count ? 'Verified fixes landed on the night branch.' : 'No fixes landed overnight.'];
   const endedDuringOutage = /^Night window ended during outage\b/i.test(run.stop ?? '');
   if (endedDuringOutage) summary.push('The night window ended during a service outage.');
   else {
     if (run.stop && !/^(?:Night window ended|Older night window expired|Window ended|Deadline)$/i.test(run.stop)) {
-      const stop = run.stop.split(/[:\r\n]/, 1)[0].replace(/[.!?]+$/, '');
+      const stop = stopSummary(run.stop);
       summary.push(`Stop reason: ${stop}.`);
     }
     if (run.outage || run.retries || run.time.outage) {

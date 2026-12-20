@@ -9,12 +9,16 @@ function alive(pid: number, group = false): boolean {
     if ((error as NodeJS.ErrnoException).code === 'EPERM') return true;
     throw error;
   }
-  if (!group) return true;
-  // A killed group can retain zombies until the OS reaps them. They cannot use the test DB.
-  const ps = spawnSync('/bin/ps', ['-ax', '-o', 'pgid=', '-o', 'stat='], { encoding: 'utf8', timeout: 2000 });
+  // Zombies cannot own a lock. A group still owns it if any member is live.
+  const args = group ? ['-ax', '-o', 'pgid=', '-o', 'stat='] : ['-p', String(pid), '-o', 'pid=', '-o', 'stat='];
+  const ps = spawnSync('/bin/ps', args, { encoding: 'utf8', timeout: 2000 });
+  return lockProcessesAlive(pid, ps);
+}
+
+export function lockProcessesAlive(pid: number, ps: { error?: Error; status: number | null; stdout: string }): boolean {
   if (ps.error || ps.status !== 0) return true; // Fail closed if identity inspection is unavailable.
-  const members = ps.stdout.trim().split('\n').map(row => row.trim().split(/\s+/)).filter(([pgid]) => Number(pgid) === pid);
-  return members.length === 0 || members.some(([, state]) => !state?.startsWith('Z'));
+  const members = ps.stdout.trim().split('\n').map(row => row.trim().split(/\s+/)).filter(([id]) => Number(id) === pid);
+  return members.length === 0 || members.some(row => row.length !== 2 || !row[1].startsWith('Z'));
 }
 
 export function lockOwner(path: string): number | undefined {

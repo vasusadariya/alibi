@@ -7,8 +7,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { childEnv } from '../src/config.ts';
-import { checkTestLock, claimLock, processGroupAlive } from '../src/lock.ts';
+import { checkTestLock, claimLock, lockProcessesAlive, processGroupAlive } from '../src/lock.ts';
 import { testCommand } from '../src/process.ts';
+
+test('lock owners ignore zombies but fail closed with live members or unavailable ps', () => {
+  const alive = (stdout: string) => lockProcessesAlive(42, { status: 0, stdout });
+  assert.equal(alive(' 42 Z+\n 77 S\n'), false);
+  assert.equal(alive('42 Z\n42 Z+\n'), false);
+  assert.equal(alive('42 Z\n42 S\n'), true);
+  assert.equal(alive('42 R\n'), true);
+  assert.equal(alive('42\n'), true);
+  assert.equal(alive('77 S\n'), true);
+  assert.equal(lockProcessesAlive(42, { status: null, error: new Error('ps unavailable'), stdout: '42 Z' }), true);
+  assert.equal(lockProcessesAlive(42, { status: 1, stdout: '42 Z' }), true);
+});
 
 test('test supervisor runs one subprocess at a time and cleans up its lock', async t => {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'alibi-process-')));

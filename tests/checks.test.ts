@@ -37,6 +37,19 @@ test('compiler routing checks diagnostic locations, not mentions in error text',
   assert.ok(!hasCompilerDiagnostic(`/other/${witness}(23,3): error TS2322: Wrong type`, '/target', witness));
 });
 
+test('compiler diagnostics reject malformed and very long locations without mistaking message text for a path', () => {
+  const check = (text: string) => hasCompilerDiagnostic(text, '/target', witness);
+  for (const line of [`${witness}(2,): error TS2322: message`, `${witness}:2:3- error TS2322: message`,
+    `${witness}(2,3): error TS: message`, `${witness}(2,3):error TS2322: message`, `${witness}(2,3): warning TS2322: message`]) {
+    assert.equal(check(line), false, line);
+  }
+  assert.ok(check(`\t${witness}:2:3\t-\terror TS2322: message\r\nmore`));
+  const long = '9'.repeat(200_000);
+  assert.ok(check(`${witness}(2,3): error TS2322: ${long}`));
+  assert.ok(!check(`${long}(2,3): error TS2322: Wrong type in ${witness}`));
+  assert.ok(!check(`${witness}(2,${long}x): error TS2322: message`));
+});
+
 test('diff guard accepts only matching, narrow changes within 200 lines', () => {
   assert.ok(pin(diff([witness])).ok);
   assert.ok(fix(diff([plan.file], [], 200)).ok);

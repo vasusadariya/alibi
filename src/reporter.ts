@@ -1,14 +1,18 @@
 import { z } from 'zod';
-import type { Ask } from './crew.ts';
+import { InvalidAnswer, parseAnswer, type Ask } from './crew.ts';
 import type { Item, Run } from './ledger.ts';
 import type { Clean, Emit } from './log.ts';
 import { droppedCount, merged, rankedPRs, reviewShortlistSize } from './report-facts.ts';
 
-const prose = z.string().trim().min(1).max(280).refine(text =>
-  !/[\p{N}\p{Cc}\p{Cf}<>\[\]`@*_\\#]|(?:https?:|www\.)/iu.test(text));
-const sentence = prose.refine(text => /^[^.!?]+[.!?]$/u.test(text));
-const answer = z.object({ headline: prose, summary: z.array(sentence).min(2).max(4),
-  priorities: z.array(z.object({ pr: z.number().int().positive(), why: sentence }).strict()).max(3) }).strict();
+const prose = z.string().trim().min(1, 'write non-empty prose').max(280, 'use at most 280 characters')
+  .refine(text => !/\p{N}/u.test(text), 'remove digits from prose')
+  .refine(text => !/[\p{Cc}\p{Cf}<>\[\]`@*_\\#]|(?:https?:|www\.)/iu.test(text), 'use plain text without links, markup, backticks, or control characters');
+const sentence = prose.refine(text => /^[^.!?]+[.!?]$/u.test(text),
+  'write one sentence ending in a period, question mark or exclamation mark, with no dots or other sentence endings inside it');
+const answer = z.object({ headline: prose,
+  summary: z.array(sentence).min(2, 'provide two to four sentences').max(4, 'provide two to four sentences'),
+  priorities: z.array(z.object({ pr: z.number().int('use a whole PR number').positive('use a positive PR number'), why: sentence }).strict())
+    .max(3, 'provide at most three review choices') }).strict();
 export type ReporterAnswer = z.infer<typeof answer>;
 
 // A free-form claim cannot reliably be classified by a keyword filter. For a
@@ -17,18 +21,32 @@ const noMergeProse = [ 'No fixes landed overnight', 'Review pending', 'No fixes 
   'Check the recorded outcomes before taking another pass.', 'Review the recorded evidence before deciding what to retry.',
   'Check where this attempt stopped.' ];
 
+function describeIssue(issue: z.ZodIssue): string {
+  const allowed = ['headline', 'summary', 'priorities', 'pr', 'why'];
+  const field = issue.path.map(part => typeof part === 'number' ? `[${part}]` : allowed.includes(part) ? `.${part}` : '.field')
+    .join('').replace(/^\./, '') || 'answer';
+  // Do not forward arbitrary keys or schema messages that quote model text.
+  const detail = issue.code === 'unrecognized_keys' ? 'remove unexpected fields'
+    : issue.code === 'invalid_type' ? `expected ${issue.expected}` : issue.message;
+  return `${field}: ${detail}`;
+}
+
 export function validateReporter(text: string, known: Set<number>, hasMerges: boolean): ReporterAnswer {
-  let json: unknown;
-  try { json = JSON.parse(text); } catch { throw new Error('Expected JSON only'); }
-  const result = answer.safeParse(json);
-  if (!result.success) throw new Error('Invalid Reporter schema or prose');
-  const { headline, summary, priorities } = result.data;
-  const remaining = new Set(known);
-  if (priorities.some(({ pr }) => !remaining.delete(pr))) throw new Error('Unknown or duplicate PR');
-  if (!hasMerges && [headline, ...summary, ...priorities.map(row => row.why)].some(line => !noMergeProse.includes(line))) {
-    throw new Error('Unverified outcome prose for a night with no merges');
+  const result = parseAnswer(text, answer, describeIssue);
+  const { headline, summary, priorities } = result;
+  const seen = new Set<number>();
+  for (const [index, { pr }] of priorities.entries()) {
+    if (!known.has(pr)) throw new InvalidAnswer(`priorities[${index}].pr: choose a PR from the supplied shortlist`);
+    if (seen.has(pr)) throw new InvalidAnswer(`priorities[${index}].pr: do not repeat a PR`);
+    seen.add(pr);
   }
-  return result.data;
+  if (!hasMerges) {
+    const fields = [['headline', headline], ...summary.map((line, index) => [`summary[${index}]`, line]),
+      ...priorities.map(({ why }, index) => [`priorities[${index}].why`, why])];
+    const rejected = fields.find(([, line]) => !noMergeProse.includes(line));
+    if (rejected) throw new InvalidAnswer(`${rejected[0]}: use only the supplied neutral phrases when no fixes merged`);
+  }
+  return result;
 }
 
 export async function reporter(run: Run, items: Item[], ask: Ask, clean: Clean, event: Emit,
@@ -45,7 +63,7 @@ export async function reporter(run: Run, items: Item[], ask: Ask, clean: Clean, 
       const controller = new AbortController();
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error('Reporter timed out')); },
+        timer = setTimeout(() => { reject(new InvalidAnswer('Reporter timed out')); controller.abort(); },
           Math.min(end - Date.now(), attempt === 1 ? Math.ceil(limit / 2) : limit));
       });
       event('agent step-start', { agent: 'reporter', attempt });
@@ -56,9 +74,7 @@ export async function reporter(run: Run, items: Item[], ask: Ask, clean: Clean, 
         const safe = validateReporter(clean(JSON.stringify(accepted)), new Set(prs.map(row => row.pr)), merges > 0);
         return { origin: 'model', answer: safe };
       } catch (error) {
-        problem = ['Expected JSON only', 'Invalid Reporter schema or prose', 'Unknown or duplicate PR',
-          'Unverified outcome prose for a night with no merges', 'Reporter timed out']
-          .find(reason => error instanceof Error && error.message === reason) ?? 'Reporter call failed';
+        problem = error instanceof InvalidAnswer ? error.message : 'Reporter call failed';
         event('agent step-error', { agent: 'reporter', attempt, detail: problem });
       } finally { clearTimeout(timer); }
   }

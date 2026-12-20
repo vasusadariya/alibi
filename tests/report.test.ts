@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Item } from '../src/ledger.ts';
-import { finishNight, finishWithReporter, localTime, preview, renderReport } from '../src/report.ts';
+import { dropKind, finishNight, finishWithReporter, localTime, preview, renderReport, stopSummary } from '../src/report.ts';
 import { rankedPRs } from '../src/report-facts.ts';
 import { reporter, validateReporter } from '../src/reporter.ts';
 import { fakeNight } from './night-fake.ts';
@@ -67,7 +67,43 @@ test('Reporter rejects numbers, unknown and duplicate PRs, wrong sentence counts
     { ...answer, headline: '[Open](https://example.test)' }, { ...answer, summary: ['Too short.'] },
     { ...answer, priorities: [{ pr: 8, why: 'Wrong reference.' }] }, { ...answer, priorities: [...answer.priorities, ...answer.priorities] },
     { ...answer, priorities: [{ pr: 7, why: 'First reason. Second reason.' }] } ]) assert.throws(() => validate(invalid));
-  assert.throws(() => validate({ ...answer, headline: 'The repairs sailed through' }, false), /Unverified outcome/);
+  assert.throws(() => validate({ ...answer, headline: 'The repairs sailed through' }, false), /headline:.*when no fixes merged/);
+});
+
+test('Reporter reuses the single-fence parser and retries with the exact safe field error it logs', async t => {
+  const { run, logs, emit } = fakeNight(t);
+  const fenced = '```json\r\n' + JSON.stringify(answer) + '\r\n```';
+  assert.deepEqual(validateReporter(fenced, new Set([7]), true), answer);
+  assert.throws(() => validateReporter(`${fenced}\n${fenced}`, new Set([7]), true), /Invalid JSON/);
+  assert.throws(() => validateReporter(`intro\n${fenced}`, new Set([7]), true), /Invalid JSON/);
+  assert.throws(() => validateReporter(JSON.stringify({ ...answer, 'private-canary': 'hidden' }), new Set([7]), true),
+    { message: 'answer: remove unexpected fields' });
+  let calls = 0;
+  const result = await reporter(run, [fix(run.date, 7)], async (_role, _thread, input) => {
+    if (++calls === 1) return JSON.stringify({ ...answer, priorities: [{ pr: 7, why: 'Check item 5.' }] });
+    const error = 'priorities[0].why: remove digits from prose';
+    assert.equal(JSON.parse(input).previousRejection, error);
+    assert.equal(logs.find(row => row.event === 'agent step-error')?.detail, error);
+    return fenced;
+  }, value => value, emit);
+  assert.equal(calls, 2);
+  assert.deepEqual(result, { origin: 'model', answer });
+});
+
+test('report text handles caught counts and stop punctuation in ordinary, malformed and long reasons', () => {
+  assert.equal(dropKind('Result: 7 of 8 CAUGHT; survived a change'), 'Behavior proof did not pass');
+  assert.equal(dropKind('7 of 8 caught; compiler failed'), 'Typecheck failed');
+  for (const reason of ['7 of caught', '7 of eight caught', '7 of 8  caught']) assert.equal(dropKind(reason), reason);
+  const digits = '9'.repeat(200_000);
+  assert.equal(dropKind(`${digits} of 8 caught`), 'Behavior proof did not pass');
+  assert.equal(dropKind(`${digits} of 8 not caught`), `${digits} of 8 not caught`);
+  assert.equal(stopSummary('Job limit reached!?: details'), 'Job limit reached');
+  assert.equal(stopSummary('Outage.\r\nDetails'), 'Outage');
+  assert.equal(stopSummary(':: truncated'), '');
+  assert.equal(stopSummary('Internal? question'), 'Internal? question');
+  assert.equal(stopSummary(`Stopped${'!'.repeat(200_000)}: details`), 'Stopped');
+  const malformed = `${'!'.repeat(200_000)} other`;
+  assert.equal(stopSummary(malformed), malformed);
 });
 
 test('Reporter times out, retries within the global budget, and falls back', async t => {
@@ -100,7 +136,7 @@ test('plain files and draft precede the Reporter; accepted prose survives a rest
     assert.equal(opened, 1);
     assert.match(bodies[0], /Review the draft.*pull\/9/);
     if (++calls === 1) return 'bad';
-    assert.match(input, /Expected JSON only/);
+    assert.match(input, /Invalid JSON/);
     return JSON.stringify(answer);
   });
   const saved = ledger.run(run.date)!;
@@ -157,7 +193,7 @@ test('Reporter sees the ranked top six and rejects a merged PR outside the short
     assert.deepEqual(data.facts.prs.map((entry: { pr: number }) => entry.pr), [7, 6, 5, 4, 3, 2]);
     assert.match(data.facts.prs[0].why, /7 changed lines/);
     if (++attempts === 1) return JSON.stringify({ ...answer, priorities: [{ pr: 1, why: 'Review the logic.' }] });
-    assert.equal(data.previousRejection, 'Unknown or duplicate PR');
+    assert.equal(data.previousRejection, 'priorities[0].pr: choose a PR from the supplied shortlist');
     return JSON.stringify(answer);
   }, value => value, () => {});
   assert.equal(attempts, 2);

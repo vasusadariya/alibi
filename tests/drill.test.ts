@@ -5,9 +5,24 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { auditSteps, runDrill, writeDrill } from '../src/drill.ts';
-import { killOwned, launchDrillSession, type ProcessRow } from '../src/drill-process.ts';
+import { killOwned, launchDrillSession, parseProcessTable, type ProcessRow } from '../src/drill-process.ts';
 import { itemBranch, nightBranch, type PR } from '../src/model.ts';
 import { fakeNight, finding, makeJobs } from './night-fake.ts';
+
+test('ps parses process identities and fails closed on malformed rows, including in long output', () => {
+  const prefix = '  123\t45 123 Fri Dec  4 09:08:07 2026 Ss+ ';
+  assert.deepEqual(parseProcessTable(`${prefix}node /alibi/worker.ts  two args\n4 1 4 Fri Dec 4 09:08:00 2026 Z+ <defunct>\n`).get(123),
+    { pid: 123, parent: 45, group: 123, start: 'Fri Dec  4 09:08:07 2026', state: 'Ss+', command: 'node /alibi/worker.ts  two args' });
+  assert.equal(parseProcessTable('4 1 4 Fri Dec 4 09:08:00 2026 Z+ <defunct>').size, 0);
+  const long = ' '.repeat(200_000);
+  const command = `node /alibi/worker.ts ${'a'.repeat(200_000)}`;
+  assert.equal(parseProcessTable(`${prefix}${long}${command}`).get(123)?.command, command);
+  for (const malformed of ['', '123 45', prefix.trimEnd(), `${prefix.replace('09:08:07', 'bad')}node`,
+    `${prefix}${long}`, `${'9'.repeat(200_000)} broken`]) {
+    assert.throws(() => parseProcessTable(`${prefix}node\n${malformed}\nbad row`), /refusing to signal/);
+    assert.throws(() => parseProcessTable(malformed), /refusing to signal/);
+  }
+});
 
 for (const branchState of ['merged', 'not merged']) {
   test(`drill SIGKILLs its real child groups and audits recovery from ${branchState}`, { timeout: 20_000 }, async t => {
