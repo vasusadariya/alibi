@@ -279,3 +279,9 @@ The compute task `AaKH_0fQj1aeBqF5uwNf` returned HTTP 200, `status: SUCCESS`, `p
 - Tirion was failing at the same time because the ChatGPT plan behind it had ended. The crew treated that as an outage, as intended, but the log did not say why. It now does.
 - Tirion runs on `gemini-3.5-flash-lite` from this point. Earlier runs used `gpt-6.2-sol`.
 - Tool note: the code in this fix was written with Claude, not Tirion, to keep Tirion's free daily quota for the overnight run.
+
+## Slice 7: running a whole night on a free model (2026-12-20)
+
+- The live drill (`runs/drill/2026-12-20-2.md`) passed at all three kill points.
+- In that run the free model needed about 21 requests per job, and one edit ran for ten minutes before Tirion marked it `incomplete`. One Tirion run is now limited to 300 seconds, its stop reason and request count are logged, and `--every N` spaces jobs out so the daily limit lasts the night.
+- Tool note: this change was also written with Claude, not Tirion, for the same quota reason as slice 6.

@@ -10,10 +10,10 @@ import { Halt, healthy, JobStopped, NightStop, outageMinutes } from './service.t
 
 export type Clock = { now(): number; sleep(ms: number): Promise<unknown> };
 export const realClock: Clock = { now: Date.now, sleep: delay };
-export type NightOptions = { hours: number; maxItems: number };
+export type NightOptions = { hours: number; maxItems: number; every?: number };
 
 export function nightOptions(args: string[]): NightOptions {
-  const result = { hours: nightLimits.hours, maxItems: nightLimits.jobs };
+  const result: NightOptions = { hours: nightLimits.hours, maxItems: nightLimits.jobs };
   const seen = new Set<string>();
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i];
@@ -22,6 +22,7 @@ export function nightOptions(args: string[]): NightOptions {
     seen.add(flag);
     if (flag === '--hours' && value * 3_600_000 >= 1 && value * 3_600_000 + nightLimits.graceMs < 2 ** 31) result.hours = value;
     else if (flag === '--max-items' && Number.isSafeInteger(value)) result.maxItems = value;
+    else if (flag === '--every' && value <= 120) result.every = value;
     else throw new Error(`Invalid night option: ${flag}`);
   }
   return result;
@@ -29,6 +30,7 @@ export function nightOptions(args: string[]): NightOptions {
 
 export function newRun(date: string, now: number, options: NightOptions): Run {
   return { date, start: now, deadline: now + options.hours * 3_600_000, maxItems: options.maxItems,
+    ...(options.every ? { paceMs: Math.round(options.every * 60_000) } : {}),
     queue: [], revision: 0, jobs: 0, edits: 0, crashes: 0, resumes: 0, retries: 0,
     phase: 'paused', since: now, time: { working: 0, idle: 0, outage: 0, paused: 0 } };
 }
@@ -133,11 +135,23 @@ export class NightControl {
       if (await this.wait(Math.min(15_000, until - this.clock.now()))) return;
     }
   }
-  async idle(): Promise<void> {
+  jobStarted(id: string): void {
+    this.state.active = id;
+    this.state.jobs++;
+    this.state.lastJobAt = this.clock.now();
+  }
+  /** Wait until the next job may start. Returns true if it waited, so the caller looks at the repository again. */
+  async pace(): Promise<boolean> {
+    const { paceMs, lastJobAt } = this.state;
+    if (!paceMs || lastJobAt === undefined || this.clock.now() >= lastJobAt + paceMs) return false;
+    await this.idle(lastJobAt + paceMs, `Spacing jobs at least ${paceMs / 60_000} minutes apart`);
+    return true;
+  }
+  async idle(until = this.clock.now() + nightLimits.idleMs, detail = 'No eligible jobs; waiting for the next rescan'): Promise<void> {
     if (this.state.idleUntil === undefined) {
-      this.state.idleUntil = Math.min(this.state.deadline, this.clock.now() + nightLimits.idleMs);
+      this.state.idleUntil = Math.min(this.state.deadline, until);
       this.phase('idle');
-      this.record('idle', { detail: 'No eligible jobs; waiting for the next rescan', until: this.state.idleUntil });
+      this.record('idle', { detail, until: this.state.idleUntil });
     }
     await this.sleepUntil(this.state.idleUntil);
     this.state.idleUntil = undefined;

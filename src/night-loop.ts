@@ -39,11 +39,16 @@ export class NightLoop {
         await this.discover(snapshot.jobs);
         this.control.boundary();
         if (!this.run.queue.length) {
-          if (this.claimRetry(snapshot)) continue;
+          const retry = this.nextRetry(snapshot);
+          if (retry) {
+            if (!await this.control.pace()) this.claimRetry(retry);
+            continue;
+          }
           this.run.rescan = true;
           await this.control.idle();
           continue;
         }
+        if (await this.control.pace()) continue;
         const current = await this.ports.snapshot('current');
         this.control.boundary();
         this.claim(current);
@@ -127,13 +132,18 @@ export class NightLoop {
     }
     this.ledger.save(item, { base: snapshot.sha, issueKey: job.findings[0].key, issueKeys: job.findings.map(issue => issue.key),
       plan: { ...job.plan, itemId: id, risk: item.plan.risk, preserve: item.plan.preserve } });
-    this.run.active = id;
-    this.run.jobs++;
+    this.control.jobStarted(id);
     this.control.save();
     this.control.record('job refreshed', { sha: snapshot.sha, findings: job.findings, mutants: job.info.mutants.length });
   }
 
-  private claimRetry(snapshot: Snapshot): boolean {
+  private claimRetry(item: Item): void {
+    this.ledger.save(item);
+    this.control.jobStarted(item.id);
+    this.control.record('second pass', { retryOf: item.retryOf, detail: item.priorReason, sha: item.base });
+  }
+
+  private nextRetry(snapshot: Snapshot): Item | undefined {
     const items = this.ledger.items(this.run.date);
     for (const first of items) {
       if (first.status !== 'dropped' || first.retryOf || first.disposition || !first.plan) continue;
@@ -143,17 +153,11 @@ export class NightLoop {
       if (saved && (terminal(saved.status) || saved.step !== 'prepare')) continue;
       const job = currentJob(snapshot.jobs, first.id, issueKeys(first));
       if (!job?.plan) continue;
-      const item: Item = { id, retryOf: first.id, priorReason: first.reason ?? first.failureCause,
+      return { id, retryOf: first.id, priorReason: first.reason ?? first.failureCause,
         date: this.run.date, issueKey: job.findings[0].key, issueKeys: job.findings.map(issue => issue.key),
         status: 'queued', step: 'prepare', reworks: 0, base: snapshot.sha,
         plan: { ...job.plan, itemId: first.plan.itemId, risk: first.plan.risk, preserve: first.plan.preserve, retry: true } };
-      this.ledger.save(item);
-      this.run.active = id;
-      this.run.jobs++;
-      this.control.record('second pass', { retryOf: first.id, detail: item.priorReason, sha: snapshot.sha });
-      return true;
     }
-    return false;
   }
 
   private async recheckBaseline(): Promise<void> {
