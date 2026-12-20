@@ -58,7 +58,7 @@ export function readConfig(home: string, env = process.env) {
 }
 
 export type Config = ReturnType<typeof readConfig>;
-export const nightLimits = { hours: 6.5, jobs: 80, edits: 200, editSeconds: 900, failures: 5, crashes: 10,
+export const nightLimits = { hours: 6.5, jobs: 80, edits: 200, editSeconds: 300, failures: 5, crashes: 10,
   idleMs: 15 * 60_000, graceMs: 30 * 60_000 };
 
 export function redactEnv(text: string, env = process.env): string {

@@ -89,7 +89,7 @@ Reject the change if any of these is true:
 Run it through Omega's `SubagentSupervisor` with a `createShellSubagentProfile` and a `LocalSandbox` whose root is the item's worktree and whose `inheritEnv` is `false`. The guarded command uses Tirion’s stdin prompt mode (see `docs/notes.md` for the original experiment):
 
 ```
-tirion --prompt - --mode build --access workspace --prompt-permission-mode fail-on-ask --format jsonl --result-file <private-receipt> --timeout 900 --ephemeral
+tirion --prompt - --mode build --access workspace --prompt-permission-mode fail-on-ask --format jsonl --result-file <private-receipt> --timeout 300 --ephemeral
 ```
 
 - The guard receives the full task on stdin and uses `--prompt -` to make those bytes the prompt, not a supplement to a generic prompt. It builds the fixed Tirion options itself. It derives `.alibi` relative to its own module, and registers its process group with an atomic link, without opening the ledger. Only the crew-lock owner reclaims stale links.
@@ -154,8 +154,9 @@ Write the intent to the ledger before each effect and the result after it.
 - Rescan after each job, then refresh the queue. When there is no work on the configured target, log `idle` and rescan every 15 minutes. Start no new job after the deadline; give the current job at most 30 additional minutes, stopping at a safe step. Do not start further outage retries after the deadline.
 - When no new jobs remain, give each eligible dropped job at most one second pass per night. A second pass gets its own allowance of up to two code reworks, the same as the first pass. Save the original reason and keep showing it to Tirion until there is new rejection evidence. Start the second pass clean from the current night branch with a distinct workflow identity, `-retry` branch and PR; leave the original PR untouched. Reconcile retry effects before repeating them after a crash.
 - On a later date, finalize an expired older night first. Reconcile known merges, close remaining unfinished jobs as `carried over`, and write the old report before starting the new night.
+- `npm run night -- --every N` leaves at least N minutes between job starts (at most 120), so a free model's daily limit lasts the night. The wait counts as idle, survives a restart, and is shown in the log and report.
 - Before a new night, Tirion must answer one short read-only prompt; otherwise nothing starts and its own reason is shown. A resumed night skips this and uses its outage waits. Tirion failures keep its error text, cleaned of secrets and capped at 300 characters. The report names the Tirion model used.
-- Brakes, all in config: 80 jobs, 200 Tirion launches, 900 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
+- Brakes, all in config: 80 jobs, 200 Tirion launches, 300 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
 
 ## 9. Logs and Morning Report
 

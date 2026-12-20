@@ -83,6 +83,14 @@ function tirionModels(ledger: Ledger, date: string): string {
   return [...new Set(used)].join(', ') || 'not recorded';
 }
 
+function requests(ledger: Ledger, date: string): number {
+  const counted = z.object({ requests: z.number().nonnegative() });
+  return ledger.events(date, 'Tirion result').reduce<number>((sum, event) => {
+    const parsed = counted.safeParse(event);
+    return parsed.success ? sum + parsed.data.requests : sum;
+  }, 0);
+}
+
 function carriedOver(item: Item): boolean {
   if (item.status !== 'skipped') return false;
   if (item.disposition !== undefined) return item.disposition === 'carried over';
@@ -238,7 +246,8 @@ export function renderReport(run: Run, ledger: Ledger, timeZone?: string): strin
     ...((run.plannerModel || run.plannerFallback) ? [`- Planner order: ${run.plannerModel && run.plannerFallback ? 'mixed' : run.plannerModel ? 'model ratings' : 'fallback'} (${run.plannerModel ?? 0} model, ${run.plannerFallback ?? 0} fallback)`] : []),
     `- Start: ${localTime(run.start, undefined, timeZone)}; end: ${localTime(run.end ?? run.since, run.start, timeZone)}`,
     `- Total: ${duration((run.end ?? run.since) - run.start)}; working: ${duration(run.time.working)}; idle: ${duration(run.time.idle)}; outage wait: ${duration(run.time.outage)}; paused: ${duration(run.time.paused)}; machine asleep or suspended: ${duration(run.suspended ?? 0)}`,
-    `- Jobs started: ${run.jobs}; merged: ${merged(items).length}; Tirion launches: ${run.edits}; recorded Tirion tokens: ${tokens(ledger, run.date)}; Tirion model: ${inline(tirionModels(ledger, run.date))}`,
+    `- Jobs started: ${run.jobs}; merged: ${merged(items).length}; Tirion launches: ${run.edits}; recorded Tirion tokens: ${tokens(ledger, run.date)}; Tirion model: ${inline(tirionModels(ledger, run.date))}; recorded model requests: ${requests(ledger, run.date) || 'none'}`,
+    ...(run.paceMs ? [`- Jobs were spaced at least ${run.paceMs / 60_000} minutes apart`] : []),
     `- Battery time: ${battery}; Crashes: ${run.crashes}; recoveries: ${run.resumes}; outage waits: ${run.retries}`,
     ...(warnings.length ? section('Power warnings', warnings, true) : []),
     '', '## Check it yourself',

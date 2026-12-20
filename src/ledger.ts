@@ -21,7 +21,7 @@ export type Item = {
 type Night = { date: string; baseline?: string; scanned?: string };
 export type Phase = 'working' | 'idle' | 'outage' | 'paused';
 export type Run = Night & {
-  start: number; deadline: number; maxItems: number; end?: number; stop?: string; active?: string;
+  start: number; deadline: number; maxItems: number; paceMs?: number; lastJobAt?: number; end?: number; stop?: string; active?: string;
   queue: string[]; planned?: boolean; batch?: { id: number; jobs: string[] }; revision: number;
   jobs: number; edits: number; crashes: number; resumes: number; retries: number;
   failures?: { cause: string; count: number; last?: string }; before?: number; after?: number;

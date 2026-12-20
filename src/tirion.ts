@@ -11,12 +11,21 @@ const receiptSchema = z.object({
   exit_classification: z.string().optional(),
 });
 export type Edit = { started: boolean; code: number | null; receipt?: z.infer<typeof receiptSchema>;
-  classification?: string; timedOut?: boolean; permissionDenied?: boolean; refusal?: { tool?: string; path?: string }; error?: string };
+  classification?: string; timedOut?: boolean; permissionDenied?: boolean; refusal?: { tool?: string; path?: string }; error?: string; requests?: number };
 
 // Tirion's own explanation. Callers still pass it through the secret cleaner.
-function ownError(raw: unknown): string | undefined {
-  const parsed = z.object({ error: z.string() }).safeParse(raw);
-  return parsed.success ? parsed.data.error.replace(/\s+/g, ' ').trim().slice(0, 300) || undefined : undefined;
+function ownError(raw: unknown, code: number | null): string | undefined {
+  const parsed = z.object({ error: z.string().nullish().catch(undefined), stop_reason: z.string().nullish().catch(undefined) }).safeParse(raw);
+  if (!parsed.success) return;
+  const { error, stop_reason: stop } = parsed.data;
+  const text = error?.trim() || (code !== 0 && stop?.trim() ? `stopped: ${stop}` : '');
+  return text.replace(/\s+/g, ' ').trim().slice(0, 300) || undefined;
+}
+
+// Counted even when the rest of the receipt is incomplete: free model plans limit requests, not tokens.
+function requestCount(raw: unknown): number | undefined {
+  const parsed = z.object({ usage: z.object({ turn: z.object({ provider_request_attempts: z.number().int().nonnegative() }) }) }).safeParse(raw);
+  return parsed.success ? parsed.data.usage.turn.provider_request_attempts : undefined;
 }
 
 export function tirionOutage(result: Edit): string | undefined {
@@ -87,7 +96,8 @@ export function parseEdit(code: number | null, stdout: string, _stderr: string, 
   const denied = z.object({ permissions: z.object({ denied: z.number().positive() }) }).safeParse(raw);
   const metadataRefusal = z.object({ alibi_refusal: z.object({ tool: z.string().optional(), path: z.string().optional() }) }).safeParse(raw);
   const refusal = metadataRefusal.success ? metadataRefusal.data.alibi_refusal : undefined;
-  return { started: true, code, receipt: receipt.success ? receipt.data : undefined, timedOut, classification, refusal, error: ownError(raw),
+  return { started: true, code, receipt: receipt.success ? receipt.data : undefined, timedOut, classification, refusal,
+    error: ownError(raw, code), requests: requestCount(raw),
     permissionDenied: !!refusal || denied.success || permissionLabel.test(reason ?? '') || reason === 'fail_on_ask' };
 }
 
