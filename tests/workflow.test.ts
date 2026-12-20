@@ -57,6 +57,21 @@ for (const service of ['push', 'open', 'review', 'clearRejection'] as const) {
   });
 }
 
+for (const stage of ['prove', 'recheck'] as const) {
+  test(`a witness compiler error at ${stage} returns to pin`, async t => {
+    const f = fakeItem(t);
+    const original = f.ops[stage];
+    const edit = f.ops.edit;
+    f.ops[stage] = async (item, plan) => item.reworks ? original(item, plan)
+      : [{ name: 'typecheck', ok: false, detail: 'TS2322: wrong type', witnessDiagnostic: true }];
+    const stages: string[] = [];
+    f.ops.edit = async (step, ...args) => { stages.push(step); return edit(step, ...args); };
+    await f.run();
+    assert.deepEqual(stages, stage === 'prove' ? ['pin', 'pin', 'fix'] : ['pin', 'fix', 'pin', 'fix']);
+    assert.equal(f.saved().status, 'merged');
+  });
+}
+
 const rejected = (detail: string) => ({ ok: false as const, sha: fixSha, analysisId: 'failed-analysis', detail });
 
 test('a real gate failure sends redacted evidence to Tirion and clears the label after rework passes', async t => {

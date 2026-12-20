@@ -3,6 +3,7 @@ import { hash } from './model.ts';
 import type { Clean } from './log.ts';
 import type { Check, Outcome, Plan, Status } from './model.ts';
 import type { Gate } from './sonar.ts';
+import type { ReporterAnswer } from './reporter.ts';
 
 export const steps = ['prepare', 'pin', 'prove', 'fix', 'recheck', 'gate', 'merge', 'close'] as const;
 export type Step = typeof steps[number];
@@ -26,6 +27,8 @@ export type Run = Night & {
   failures?: { cause: string; count: number; last?: string }; before?: number; after?: number;
   phase: Phase; since: number; time: Record<Phase, number>; suspended?: number; waitingUntil?: number; power?: 'ac' | 'battery';
   draft?: string; draftNote?: string; plannerModel?: number; plannerFallback?: number; finishedAt?: string;
+  reporter?: { origin: 'model' | 'fallback'; answer?: ReporterAnswer }; draftPrepared?: boolean; reporterPublished?: boolean;
+  mainBefore?: string; mainUnchanged?: boolean; batterySince?: number; batteryMs?: number;
   finalized?: boolean; heartbeat?: number; rescan?: boolean; idleUntil?: number; outage?: { name: string; attempt: number; until: number; detail: string };
 };
 
@@ -33,9 +36,10 @@ export class Ledger {
   readonly db: DatabaseSync;
   readonly clean: Clean;
   eventDate?: string;
-  constructor(path: string, clean: Clean = value => value) {
+  constructor(path: string, clean: Clean = value => value, readOnly = false) {
     this.clean = clean;
-    this.db = new DatabaseSync(path);
+    this.db = new DatabaseSync(path, { readOnly });
+    if (readOnly) { this.db.exec('PRAGMA busy_timeout = 5000'); return; }
     this.db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS night (key INTEGER PRIMARY KEY CHECK(key = 1), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS binding (key INTEGER PRIMARY KEY CHECK(key = 1), identity TEXT NOT NULL);
@@ -134,6 +138,11 @@ export class Ledger {
     if (this.eventDate) this.db.prepare('INSERT INTO night_event (date, ts, item, name, data) VALUES (?, ?, ?, ?, ?)')
       .run(this.eventDate, ...values);
     else this.db.prepare('INSERT INTO event (ts, item, name, data) VALUES (?, ?, ?, ?)').run(...values);
+  }
+  history(date: string, after = 0): { id: number; ts: string; item: string | null; name: string; data: Record<string, unknown> }[] {
+    return this.db.prepare('SELECT id, ts, item, name, data FROM night_event WHERE date = ? AND id > ? ORDER BY id').all(date, after)
+      .map(row => ({ id: Number(row.id), ts: String(row.ts), item: row.item === null ? null : String(row.item),
+        name: String(row.name), data: JSON.parse(String(row.data)) }));
   }
   events(date: string, name: string): unknown[] {
     return this.db.prepare('SELECT data FROM night_event WHERE date = ? AND name = ? ORDER BY id').all(date, name)

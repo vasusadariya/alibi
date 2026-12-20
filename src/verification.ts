@@ -90,11 +90,12 @@ export class Verification {
     } finally { this.trees.close(name); }
   }
   async prove(root: string, sha: string, plan: Plan, witness?: string): Promise<Check[]> {
-    const checks: Check[] = [];
     const target = plan.proof !== 'type-only' ? inspect(root, { ...plan, column: plan.findings?.[0]?.column }) : undefined;
     if (witness && target && copiedSource(readFileSync(sourcePath(root, witness), 'utf8'), target.source)) {
       return [{ name: 'real source', ok: false, detail: 'Do not evaluate copied source; import the real module and exercise its exported callers' }];
     }
+    const checks: Check[] = witness ? [this.runner.typecheck(root, witness)] : [];
+    if (checks.some(check => !check.ok)) return checks;
     const folder = plan.proof !== 'type-only' ? mkdtempSync(join(tmpdir(), 'alibi-proof-')) : undefined;
     try {
       for (let attempt = 1; attempt <= 3; attempt++) {
@@ -120,7 +121,11 @@ export class Verification {
     const checks = [guard(inspectDiff(root, item.witnessSha!), 'fix', plan.file, witness)];
     if (!typeOnly || item.witnessHash) checks.unshift(unchanged(root, item, plan));
     const total = inspectDiff(root, item.base!);
-    checks.push(...guardFinalDiff(total.paths, file => inspectDiff(root, item.base!, file), plan.file, witness));
+    for (const check of guardFinalDiff(total.paths, file => inspectDiff(root, item.base!, file), plan.file, witness)) {
+      const prior = checks.findIndex(candidate => candidate.name === check.name);
+      if (prior === -1) checks.push(check);
+      else if (checks[prior].ok) checks[prior] = check;
+    }
     if (checks.some(check => !check.ok)) return checks;
     if (typeOnly) {
       // Use stdout as-is: trimming original source can change emitted copyright/comments.
@@ -137,7 +142,7 @@ export class Verification {
       if (!proof.ok) return checks;
     }
     if (item.witnessHash) checks.push(await this.runner.tests(root, witness));
-    checks.push(await this.runner.tests(root, undefined, lcov), this.runner.typecheck(root));
+    checks.push(await this.runner.tests(root, undefined, lcov), this.runner.typecheck(root, item.witnessHash ? witness : undefined));
     if (!typeOnly && checks.every(check => check.ok)) {
       checks.push(await this.mutants(item.witnessSha!, plan, item.witnessHash ? witness : undefined, item.fixBlob));
     }

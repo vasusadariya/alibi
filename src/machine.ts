@@ -13,6 +13,7 @@ import { issueKeys } from './jobs.ts';
 import { permissionRefused, tirionOutage, type Edit } from './tirion.ts';
 
 export type MachineControls = { retry?: Retry; boundary?: () => void; launch?: () => void;
+  afterMergeDispatch?: () => Promise<unknown>;
   explain?: (verdict: Verdict, file: string) => Promise<string | undefined>;
   headClock?: { now(): number; sleep(ms: number): Promise<unknown> } };
 
@@ -45,7 +46,7 @@ export class Machine {
   }
   save(update: Partial<Item>): void { this.ledger.save(this.item, update); }
   async effect<T>(name: string, action: () => Promise<T> | T): Promise<T> {
-    this.ledger.event(this.item.id, 'intent', { name, step: this.item.step, reworks: this.item.reworks });
+    this.ledger.event(this.item.id, 'intent', { name, step: this.item.step, reworks: this.item.reworks, pid: process.pid });
     try {
       const result = await action();
       this.ledger.event(this.item.id, 'effect result', { name, ok: true });
@@ -86,16 +87,18 @@ export class Machine {
     const verdict = verdictSchema.parse({ itemId: this.plan.itemId, stage, ok: failed.length === 0, checks, explanation });
     this.record('handoff', { verdict });
     if (verdict.ok) return true;
-    const witnessRetry = stage === 'witness' || coverageOnly;
+    const witnessType = failed.some(check => check.name === 'typecheck' && check.witnessDiagnostic);
+    const witnessRetry = stage === 'witness' || coverageOnly || witnessType;
     const permanent = failed.some(check => check.name === 'emitted JavaScript');
     const advice = permanent ? undefined : failed.some(check => check.detail === 'Tirion permission refused')
       ? 'Use only file reading and editing tools, with no shell commands. Read only inside this folder; do not open node_modules.'
-      : await this.controls.explain?.({ ...verdict, stage: coverageOnly ? 'witness' : stage }, witnessRetry ? witnessPath(this.plan) : this.plan.file);
+      : await this.controls.explain?.({ ...verdict, stage: witnessRetry ? 'witness' : stage }, witnessRetry ? witnessPath(this.plan) : this.plan.file);
     const cause = `${stage}: ${failed.map(check => check.name === 'Tirion edit' ? check.detail : check.name).join(', ')}`;
     if (permanent || this.item.reworks >= maxReworks) this.save({ step: 'close', outcome: 'dropped', reason: explanation, advice, failureCause: cause });
     else {
       this.save({ step: witnessRetry ? 'pin' : 'fix', reworks: this.item.reworks + 1, reason: explanation, advice,
-        ...(coverageOnly ? { pinBase: this.item.witnessSha, priorFixHead: this.item.fixSha,
+        ...(coverageOnly || witnessType || (stage === 'witness' && this.item.witnessSha && failed.some(check => check.name === 'typecheck'))
+          ? { pinBase: this.item.witnessSha, priorFixHead: this.item.fixSha ?? this.item.priorFixHead,
           existingChecks: undefined, witnessHash: undefined, witnessChecks: undefined } : {}),
         fixBase: witnessRetry ? undefined : this.item.fixSha ?? this.item.fixBase,
         fixBaseBlob: witnessRetry ? undefined : this.item.fixBlob ?? this.item.fixBaseBlob,
@@ -228,7 +231,7 @@ export class Machine {
       if (!item.pr) {
         const opened = await this.service('open or reuse draft', () => ops.open(item, plan));
         this.validatePR(opened);
-        this.save({ pr: opened.number });
+        this.save({ pr: opened.number, prUrl: opened.url });
       }
     }
     const number = item.pr!;
@@ -272,7 +275,7 @@ export class Machine {
     this.save({ outcome: 'merged', step: 'close', prUrl: current.url });
     this.record('merged on GitHub', { pr, sha: gatedSha, url: current.url });
   }
-  private tryMerge(number: number, sha: string): PR {
+  private async tryMerge(number: number, sha: string): Promise<PR> {
     let pr = this.readPR(number);
     if (pr.state === 'MERGED') {
       if (this.item.mergeStarted && pr.headRefOid === sha) this.record('merge reconciled', { pr: number, sha });
@@ -285,7 +288,10 @@ export class Machine {
     if (pr.isDraft) throw new Error('PR is still a draft after marking ready');
     this.controls.boundary?.();
     this.save({ mergeStarted: true });
+    this.ledger.event(this.item.id, 'merge intent', { pr: number, sha, step: 'merge', attempt: this.item.reworks, pid: process.pid });
     this.ops.merge(number, sha, this.item, this.plan);
+    // The drill may interrupt after dispatch but before the local result is read.
+    await this.controls.afterMergeDispatch?.();
     const merged = this.readPR(number);
     if (merged.state === 'OPEN' && merged.headRefOid === sha) throw new Error('GitHub did not confirm the merge');
     return merged;

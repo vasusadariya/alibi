@@ -33,7 +33,9 @@ export function runtime(config: Config, ledger: Ledger, folder: string, date: st
       return { sha, jobs: groupJobs(root, issues), issues: issues.length };
     },
     execute(item: Item, controls?: MachineControls) {
-      return runOne(join(folder, 'omega.sqlite'), new Machine(ledger, ops, item, night.branch, emit, undefined, controls));
+      const afterMergeDispatch = process.env.ALIBI_DRILL_POINT === 'Merge intent'
+        ? () => new Promise(resolve => setTimeout(resolve, 2_000)) : undefined;
+      return runOne(join(folder, 'omega.sqlite'), new Machine(ledger, ops, item, night.branch, emit, undefined, { ...controls, afterMergeDispatch }));
     },
   };
 }

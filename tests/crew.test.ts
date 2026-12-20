@@ -86,7 +86,7 @@ test('the Verifier may add advice but never replaces evidence or changes the ver
   ]);
 });
 
-test('both roles run as real Omega agent steps against an in-memory model provider', async t => {
+test('all model roles run as real Omega agent steps against an in-memory provider', async t => {
   const f = fakeNight(t);
   const provider: ModelProvider = { id: 'fake:local', supports: ['text'], async generate(request) {
     const messages = JSON.stringify(request.messages);
@@ -94,14 +94,21 @@ test('both roles run as real Omega agent steps against an in-memory model provid
     if (messages.includes('Rate the supplied jobs')) {
       assert.match(messages, /0123456789abcdef/);
       assert.match(messages, /one sentence naming the inputs and outputs/);
-    } else {
-      assert.match(messages, /surviving mutant means the test is too weak/);
+      return { content: 'plan answer' };
     }
-    return { content: messages.includes('Rate the supplied jobs') ? 'plan answer' : 'advice answer' };
+    if (messages.includes('Full example')) {
+      assert.match(messages, /headline.*summary.*priorities.*why/);
+      assert.match(messages, /No digits, file names, rule IDs, backticks, abbreviations/);
+      assert.match(messages, /No dots inside a sentence/);
+      return { content: 'reporter answer' };
+    }
+    assert.match(messages, /surviving mutant means the test is too weak/);
+    return { content: 'advice answer' };
   } };
   const ask = omegaCrew(join(f.root, 'omega.sqlite'), provider.id, provider);
   assert.equal(await ask('planner', 'test-plan', 'payload-for-test'), 'plan answer');
   assert.equal(await ask('verifier', 'test-advice', 'payload-for-test'), 'advice answer');
+  assert.equal(await ask('reporter', 'test-reporter', 'payload-for-test'), 'reporter answer');
 });
 
 test('planner retries with the specific preservation type error', async t => {

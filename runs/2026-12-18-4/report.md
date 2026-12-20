@@ -68,3 +68,6 @@
 - Jobs started: 48; merged: 34; Tirion launches: 100; recorded Tirion tokens: 5479368
 - Open issues: 120 before / 68 at last scan
 - Crashes: 0; resumes: 0; outage waits: 5
+
+**Draft PR:** [Review the draft](https://github.com/vasusadariya/radar/pull/49)
+**Finished:** 2026-12-19T04:47:26.055Z

@@ -43,6 +43,21 @@ export class GitHub {
     if (prs.length > 1) throw new Error('More than one PR for this item and night');
     return prs[0];
   }
+  jobPRs(head: string): PR[] {
+    const raw = this.gh('pr', 'list', '--head', head, '--state', 'all', '--limit', '100', '--json', fields);
+    return z.array(prSchema).parse(JSON.parse(raw)).filter(pr => !pr.isCrossRepository && pr.headRefName === head);
+  }
+  mergeCommit(number: number): string {
+    return z.object({ merge_commit_sha: shaSchema }).parse(JSON.parse(this.api('GET', `pulls/${number}`))).merge_commit_sha;
+  }
+  nightCommits(base: string, branch: string): { sha: string; parents: { sha: string }[] }[] {
+    const sha = shaSchema.parse(base);
+    const result = z.object({ total_commits: z.number(), status: z.enum(['ahead', 'identical']), commits: z.array(z.object({
+      sha: shaSchema, parents: z.array(z.object({ sha: shaSchema })),
+    })) }).parse(JSON.parse(this.api('GET', `compare/${sha}...${encodeURIComponent(branch)}`)));
+    if (result.total_commits !== result.commits.length) throw new Error('Incomplete GitHub commit comparison');
+    return result.commits;
+  }
   view(number: number): PR {
     return prSchema.parse(JSON.parse(this.gh('pr', 'view', String(number), '--json', fields)));
   }
@@ -92,6 +107,17 @@ export class GitHub {
     const opened = this.open(branch, 'main', review);
     if (opened.state !== 'OPEN' || !opened.isDraft) throw new Error('Night PR is not an open draft; left unchanged');
     return opened.url;
+  }
+  publishNight(branch: string, review: Review): void {
+    const pr = this.find(branch, 'main');
+    if (!pr || pr.state !== 'OPEN' || !pr.isDraft) throw new Error('Night PR is not an open draft; left unchanged');
+    const current = z.object({ title: z.string(), body: z.string().nullable() })
+      .parse(JSON.parse(this.api('GET', `pulls/${pr.number}`)));
+    if (current.title !== review.title || current.body?.trimEnd() !== review.body.trimEnd()) this.update(pr.number, review);
+  }
+  main(): string {
+    return z.object({ object: z.object({ sha: shaSchema }) })
+      .parse(JSON.parse(this.api('GET', 'git/ref/heads/main'))).object.sha;
   }
   merge(pr: number, sha: string, review: Review): void {
     this.gh(...squashArgs(pr, sha, review));
