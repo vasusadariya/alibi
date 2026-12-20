@@ -11,7 +11,13 @@ const receiptSchema = z.object({
   exit_classification: z.string().optional(),
 });
 export type Edit = { started: boolean; code: number | null; receipt?: z.infer<typeof receiptSchema>;
-  classification?: string; timedOut?: boolean; permissionDenied?: boolean; refusal?: { tool?: string; path?: string } };
+  classification?: string; timedOut?: boolean; permissionDenied?: boolean; refusal?: { tool?: string; path?: string }; error?: string };
+
+// Tirion's own explanation. Callers still pass it through the secret cleaner.
+function ownError(raw: unknown): string | undefined {
+  const parsed = z.object({ error: z.string() }).safeParse(raw);
+  return parsed.success ? parsed.data.error.replace(/\s+/g, ' ').trim().slice(0, 300) || undefined : undefined;
+}
 
 export function tirionOutage(result: Edit): string | undefined {
   if (result.timedOut || permissionRefused(result)) return;
@@ -81,6 +87,13 @@ export function parseEdit(code: number | null, stdout: string, _stderr: string, 
   const denied = z.object({ permissions: z.object({ denied: z.number().positive() }) }).safeParse(raw);
   const metadataRefusal = z.object({ alibi_refusal: z.object({ tool: z.string().optional(), path: z.string().optional() }) }).safeParse(raw);
   const refusal = metadataRefusal.success ? metadataRefusal.data.alibi_refusal : undefined;
-  return { started: true, code, receipt: receipt.success ? receipt.data : undefined, timedOut, classification, refusal,
+  return { started: true, code, receipt: receipt.success ? receipt.data : undefined, timedOut, classification, refusal, error: ownError(raw),
     permissionDenied: !!refusal || denied.success || permissionLabel.test(reason ?? '') || reason === 'fail_on_ask' };
+}
+
+export async function requireTirion(root: string, probe: typeof tirion = tirion): Promise<void> {
+  const result = await probe(root, 'Reply only ALIBI_OK. Do not use tools, read files, or make changes.', 60, true);
+  if (result.code === 0 && result.receipt?.outcome.status === 'completed') return;
+  const cause = result.error ?? tirionOutage(result) ?? (result.timedOut ? 'no answer within 60 seconds' : `exit ${result.code ?? 'unknown'}`);
+  throw new Error(`Night preflight: Tirion is not working, so nothing was started. ${cause}`);
 }

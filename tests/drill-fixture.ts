@@ -21,14 +21,20 @@ if (role === 'supervisor') {
   const ledger = new Ledger(path);
   ledger.eventDate = date;
   const event = (name: string, step: string) => ledger.event(id, name, { step, attempt: 0 });
-  if (phase !== 'Tirion edit') ledger.event(id, 'resume', {});
+  if (phase !== 'Tirion edit' && phase !== 'unregistered') ledger.event(id, 'resume', {});
   if (phase === 'Tirion edit') {
     event('step-start', 'prepare');
     event('step-end', 'prepare');
-    launch('tirion');
+    // Same order as a real night: the intent is saved before the wrappers exist or hold their locks.
+    event('step-start', 'pin');
+    ledger.event(id, 'intent', { step: 'pin', reworks: 0, name: 'Tirion edit', pid: process.pid });
     launch('test');
     const deadline = Date.now() + 5000;
-    while ((!lockOwner(join(root, 'tirion.lock')) || !lockOwner(join(root, 'test.lock'))) && Date.now() < deadline) await delay(10);
+    while (!lockOwner(join(root, 'test.lock')) && Date.now() < deadline) await delay(10);
+    launch('tirion');
+    forever();
+  } else if (phase === 'unregistered') {
+    launch('leaf'); // Detached, and never recorded in a lock.
     event('step-start', 'pin');
     ledger.event(id, 'intent', { step: 'pin', reworks: 0, name: 'Tirion edit', pid: process.pid });
     forever();
@@ -56,6 +62,7 @@ if (role === 'supervisor') {
     unlock();
   }
 } else if (role === 'tirion' || role === 'test') {
+  await delay(300);
   claimLock(path, join(root, `${role}.lock`), true);
   launch('leaf', false);
   forever();

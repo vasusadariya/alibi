@@ -11,9 +11,11 @@ export type Point = typeof points[number];
 type Event = ReturnType<Ledger['history']>[number];
 type Check = { name: string; ok: boolean; detail: string };
 type Kill = { point: Point; event?: Event; at?: number; running?: string; gone?: boolean; merge?: string; recovery?: number };
+export type Killed = { at: number; running: string; gone: boolean; drainError?: string };
 export type DrillSession = {
+  pid?: number;
   alive(): boolean;
-  kill(point?: Point, workerPid?: number): Promise<{ at: number; running: string; gone: boolean; drainError?: string } | undefined>;
+  kill(point?: Point, workerPid?: number): Promise<Killed | undefined>;
 };
 export type DrillPorts = {
   run(): Run | undefined;
@@ -175,7 +177,10 @@ export async function runDrill(date: string, base: string, ports: DrillPorts): P
   } catch (error) {
     failure = { name: 'Drill execution', ok: false, detail: message(error) };
     if (session?.alive()) {
-      try { await session.kill(); } catch (cleanup) { failure.detail += `; safe shutdown not confirmed: ${message(cleanup)}`; }
+      try { await session.kill(); } catch (cleanup) {
+        const pid = session.pid ? ` (supervisor PID ${session.pid})` : '';
+        failure.detail += `; safe shutdown not confirmed: ${message(cleanup)}. The night may still be running${pid}. Stop it with: touch .alibi/STOP`;
+      }
     }
   }
   let checks: Check[];

@@ -132,12 +132,13 @@ export class Machine {
   private async checkEditService(result: Edit, stage: 'pin' | 'fix'): Promise<void> {
     if (result.timedOut || permissionRefused(result)) return;
     const outage = tirionOutage(result);
-    if (outage) throw new Outage(outage);
+    const detail = result.error ? `: ${result.error}` : '';
+    if (outage) throw new Outage(outage + detail);
     if (result.code === 0) return;
     this.controls.launch?.();
     const ok = await healthy(() => this.ops.tirionHealth?.(this.plan) ?? false);
     this.record('Tirion health', { stage, ok });
-    if (!ok) throw new Outage('Tirion health check failed after an unsuccessful exit');
+    if (!ok) throw new Outage(`Tirion health check failed after an unsuccessful exit${detail}`);
   }
   private async retryEdit<T>(attempt: () => Promise<T>): Promise<T> {
     let first = await attempt().catch(error => {

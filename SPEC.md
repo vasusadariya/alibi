@@ -154,6 +154,7 @@ Write the intent to the ledger before each effect and the result after it.
 - Rescan after each job, then refresh the queue. When there is no work on the configured target, log `idle` and rescan every 15 minutes. Start no new job after the deadline; give the current job at most 30 additional minutes, stopping at a safe step. Do not start further outage retries after the deadline.
 - When no new jobs remain, give each eligible dropped job at most one second pass per night. A second pass gets its own allowance of up to two code reworks, the same as the first pass. Save the original reason and keep showing it to Tirion until there is new rejection evidence. Start the second pass clean from the current night branch with a distinct workflow identity, `-retry` branch and PR; leave the original PR untouched. Reconcile retry effects before repeating them after a crash.
 - On a later date, finalize an expired older night first. Reconcile known merges, close remaining unfinished jobs as `carried over`, and write the old report before starting the new night.
+- Before a new night, Tirion must answer one short read-only prompt; otherwise nothing starts and its own reason is shown. A resumed night skips this and uses its outage waits. Tirion failures keep its error text, cleaned of secrets and capped at 300 characters. The report names the Tirion model used.
 - Brakes, all in config: 80 jobs, 200 Tirion launches, 900 seconds per Tirion run, a baseline recheck after five consecutive dropped jobs with the same cause (stop if it fails; otherwise log success, reset the streak and continue), and `.alibi/STOP`. Brakes stop at safe boundaries and still write the report. The job cap limits new claims, not completion of the current job.
 
 ## 9. Logs and Morning Report
@@ -198,6 +199,8 @@ Suggested files: `src/cli.ts`, `config.ts`, `ledger.ts`, `log.ts`, `git.ts`, `so
 ## 11. Pull-the-plug drill
 
 `npm run drill -- --hours 1 --max-items 3` refuses an unfinished night, then starts the normal night command. Trigger once per point from saved ledger events: a running Tirion edit, a running SonarQube gate, and saved merge intent. Verify ownership, start time and command line for the launched supervisor, worker group and registered Tirion/test groups; send `SIGKILL` to the supervisor first and the rest immediately after. Never signal by process name. Confirm exit, observe GitHub merge state before the merge-point restart, then wait a few seconds and resume using the normal command. On failure or Ctrl-C print `npm run night` for recovery.
+
+The Tirion intent is saved before its wrapper starts and takes a lock. If a checkpoint finds a detached process that is not registered yet, or the process list changes between the two scans, send no signal and look again. Fail if that lasts 15 seconds. Shutdown after a failure retries for the same 15 seconds; if it still cannot verify the processes, report the supervisor PID and `touch .alibi/STOP`.
 
 Write only `runs/drill/<runId>.md` from the drill itself. Record kill time, interrupted activity, recovery duration, and missing points as `not reached`. Audit at most one PR per job branch, exactly one squash commit per merged PR, terminal jobs, unchanged main, and no replay of a step saved as finished. Show any replay of interrupted steps separately. Do not write to `run.jsonl` from the drill.
 

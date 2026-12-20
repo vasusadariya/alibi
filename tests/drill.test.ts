@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { auditSteps, runDrill, writeDrill } from '../src/drill.ts';
-import { killOwned, launchDrillSession, parseProcessTable, type ProcessRow } from '../src/drill-process.ts';
+import { killOwned, launchDrillSession, NotReady, parseProcessTable, processes, type ProcessRow } from '../src/drill-process.ts';
 import { itemBranch, nightBranch, type PR } from '../src/model.ts';
 import { fakeNight, finding, makeJobs } from './night-fake.ts';
 
@@ -24,6 +25,16 @@ test('ps parses process identities and fails closed on malformed rows, including
   }
 });
 
+// Every fixture command line names its own temporary folder, so this cannot match anything else.
+function cleanUp(t: TestContext, root: string): void {
+  t.after(() => {
+    for (const row of processes().values()) {
+      if (!row.command.includes(`${root}/`)) continue;
+      try { process.kill(row.pid, 'SIGKILL'); } catch { /* Already gone. */ }
+    }
+  });
+}
+
 for (const branchState of ['merged', 'not merged']) {
   test(`drill SIGKILLs its real child groups and audits recovery from ${branchState}`, { timeout: 20_000 }, async t => {
     const f = fakeNight(t);
@@ -38,6 +49,7 @@ for (const branchState of ['merged', 'not merged']) {
       tirion: join(f.root, 'tirion.ts'), test: join(f.root, 'test.ts') };
     const unrelated = spawn(process.execPath, ['--experimental-strip-types', join(f.root, 'leaf.ts'), 'leaf', f.root, date], { stdio: 'ignore', detached: true });
     t.after(() => { unrelated.kill('SIGKILL'); });
+    cleanUp(t, f.root);
     const log = join(f.root, 'run.jsonl');
     writeFileSync(log, 'immutable\n');
     const view = (): PR => ({ number: 7, url: 'https://example.test/pull/7', headRefOid: head,
@@ -73,6 +85,45 @@ test('the kill list refuses a changed process start time before signalling', () 
   const list = { supervisor: row, groups: [], members: [], supervisorChildren: [] };
   // Never use a real PID for the deliberately mismatched signal target.
   assert.throws(() => killOwned(list, { ...list, supervisor: { ...row, pid: 2147483647, start: 'second' } }), /identities changed/);
+});
+
+test('a detached child that never registers fails the checkpoint and the shutdown without any signal', { timeout: 20_000 }, async t => {
+  const f = fakeNight(t);
+  const entry = fileURLToPath(new URL('./drill-fixture.ts', import.meta.url));
+  for (const name of ['supervisor', 'worker', 'tirion', 'test', 'leaf']) symlinkSync(entry, join(f.root, `${name}.ts`));
+  const files = { supervisor: join(f.root, 'supervisor.ts'), worker: join(f.root, 'worker.ts'),
+    tirion: join(f.root, 'tirion.ts'), test: join(f.root, 'test.ts') };
+  cleanUp(t, f.root);
+  const settle = 600;
+  const session = launchDrillSession(f.root, f.root, files,
+    ['--experimental-strip-types', files.supervisor, 'supervisor', f.root, f.run.date, 'merged', 'unregistered'],
+    process.env, error => assert.fail(error.message), settle);
+  const marker = () => f.ledger.history(f.run.date).find(event => event.name === 'intent');
+  for (let i = 0; i < 400 && !marker(); i++) await delay(20);
+  const worker = Number(marker()!.data.pid);
+  const ours = () => [...processes().values()].filter(row => row.command.includes(`${f.root}/`)).length;
+  for (let i = 0; i < 100 && ours() < 3; i++) await delay(20);
+  assert.equal(ours(), 3);
+  const began = Date.now();
+  assert.equal(await session.kill('Tirion edit', worker), undefined, 'the first look only waits');
+  const poll = async () => { for (;;) { await session.kill('Tirion edit', worker); await delay(20); } };
+  await assert.rejects(poll, /Unregistered detached child.*unchanged for 0\.6 seconds/);
+  assert.ok(Date.now() - began >= settle);
+  await assert.rejects(session.kill(), /Unregistered detached child.*unchanged/);
+  assert.equal(ours(), 3, 'nothing was signalled');
+  assert.equal(session.alive(), true);
+});
+
+test('a failed shutdown says what may still be running and how to stop it', async t => {
+  const f = fakeNight(t);
+  const sha = 'a'.repeat(40);
+  const result = await runDrill(f.run.date, sha, {
+    run: () => undefined, items: () => [], main: () => sha, view: () => assert.fail(), jobPRs: () => [], mergeCommit: () => assert.fail(),
+    nightCommits: () => [], stop: () => false,
+    history: () => [{ id: 1, ts: new Date().toISOString(), item: 'job', name: 'intent', data: { name: 'Tirion edit', step: 'pin', pid: 4242 } }],
+    launch: () => ({ pid: 777, alive: () => true, kill: async () => { throw new NotReady('Unregistered detached child'); } }),
+  });
+  assert.match(result.checks[0].detail, /may still be running \(supervisor PID 777\)\. Stop it with: touch \.alibi\/STOP/);
 });
 
 test('completed step replay is audited separately from interrupted step replay', t => {
