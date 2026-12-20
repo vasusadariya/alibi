@@ -19,6 +19,7 @@ import { nightOptions, realClock } from './night-control.ts';
 import type { NightOptions } from './night-control.ts';
 import { finishWithReporter, finishOffline, preview } from './report.ts';
 import { preflight } from './preflight.ts';
+import { requireTirion } from './tirion.ts';
 import { macPower, requireAC } from './power.ts';
 import { runtime } from './runtime.ts';
 import { launchWorker, nextRunId, supervise } from './supervisor.ts';
@@ -98,6 +99,8 @@ async function main(argv: string[], clean: Clean): Promise<void> {
             if (process.env.ALIBI_DRILL_OWNER !== String(process.ppid) || (resuming ? saved?.date !== expected
               : Boolean(saved) || nextRunId(ledger, localDate()) !== expected)) throw new Error('Drill night ownership changed; start refused');
           }
+          // A resumed night keeps its own outage waits instead of refusing to start.
+          if (!ledger.unfinished()) await requireTirion(home);
           await overnight(config, ledger, folder, options, Boolean(expected));
         }
         else if (name === 'finish') {
