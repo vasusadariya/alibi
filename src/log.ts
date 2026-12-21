@@ -1,10 +1,23 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 export type Clean = (text: string) => string;
 export type Emit = (event: string, data?: Record<string, unknown>) => void;
+
+export function safeRunId(run: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(run)) {
+    throw new Error('Invalid run ID');
+  }
+  return run;
+}
+
 export function createLog(home: string, run: string, clean: Clean): Emit {
-  const folder = join(home, 'runs', run);
+  safeRunId(run);
+  const base = resolve(home, 'runs');
+  const folder = resolve(base, run);
+  if (!folder.startsWith(base + sep)) {
+    throw new Error('Invalid run ID path traversal');
+  }
   mkdirSync(folder, { recursive: true });
   return (event, data = {}) => {
     const line = JSON.stringify({ ts: new Date().toISOString(), run, pid: process.pid, event, ...data },

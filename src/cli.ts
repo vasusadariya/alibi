@@ -11,7 +11,7 @@ import type { Job } from './jobs.ts';
 import { Ledger } from './ledger.ts';
 import type { Item } from './ledger.ts';
 import { checkTestLock, claimLock } from './lock.ts';
-import { createLog, message } from './log.ts';
+import { createLog, message, safeRunId } from './log.ts';
 import type { Clean, Emit } from './log.ts';
 import { terminal } from './model.ts';
 import { localDate } from './night.ts';
@@ -62,6 +62,7 @@ async function main(argv: string[], clean: Clean): Promise<void> {
   }
   if (name === 'report') {
     if (!argument || extra) throw new Error('Usage: npm run report -- <runId>');
+    safeRunId(argument);
     const ledger = new Ledger(join(home, '.alibi', 'ledger.sqlite'), clean, true);
     try { process.stdout.write(preview(home, argument, ledger)); }
     finally { ledger.close(); }
@@ -104,6 +105,7 @@ async function main(argv: string[], clean: Clean): Promise<void> {
           await overnight(config, ledger, folder, options, Boolean(expected));
         }
         else if (name === 'finish') {
+          safeRunId(argument!);
           const github = new GitHub(config.target);
           console.log(finishOffline(home, ledger, argument!, (branch, review) => github.nightDraft(branch, review, false), Date.now()));
         } else await execute(name, argument, config, ledger, folder);

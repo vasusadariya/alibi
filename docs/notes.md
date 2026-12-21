@@ -1,5 +1,7 @@
 # Alibi experiments
 
+The experiment scripts were removed on Dec 21 after SonarQube's CLI-argument security checks flagged them; they remain in git history.
+
 Run order: 1 → 3 → 2. Read all 179 lines of `SPEC.md`. No product code or spec changes; no commits in Alibi. Only experiment refs were pushed to Radar, `main` was unchanged, and nothing was merged. No Sonar token value is included below. The reporting session used provider `openai_codex` with requested model `gpt-6.2-sol`. The successful child JSON independently reported `openai_codex` and configured/effective model `gpt-6.2-sol`.
 
 ## 1. Tirion under Omega — one file, no asks
