@@ -39,8 +39,9 @@ export class Ledger {
   constructor(path: string, clean: Clean = value => value, readOnly = false) {
     this.clean = clean;
     this.db = new DatabaseSync(path, { readOnly });
-    if (readOnly) { this.db.exec('PRAGMA busy_timeout = 5000'); return; }
-    this.db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
+    this.db.exec('PRAGMA busy_timeout = 5000');
+    if (readOnly) { return; }
+    this.db.exec(`PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS night (key INTEGER PRIMARY KEY CHECK(key = 1), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS binding (key INTEGER PRIMARY KEY CHECK(key = 1), identity TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY, issue TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
