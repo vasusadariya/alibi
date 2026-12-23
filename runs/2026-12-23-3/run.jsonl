@@ -1,0 +1,5 @@
+{"ts":"2026-12-23T09:38:08.175Z","run":"2026-12-23-3","pid":48419,"event":"night start","deadline":1798042088174,"maxItems":80}
+{"ts":"2026-12-23T09:38:09.956Z","run":"2026-12-23-3","pid":48677,"event":"brake","detail":".alibi/STOP is present"}
+{"ts":"2026-12-23T09:38:09.976Z","run":"2026-12-23-3","pid":48419,"event":"night end","detail":".alibi/STOP is present"}
+{"ts":"2026-12-23T09:38:11.911Z","run":"2026-12-23-3","pid":48419,"event":"night report","detail":"Draft PR unavailable: GitHub REST GET compare/main...branch-night-2026-12-23-3 failed (exit 1): gh: Not Found (HTTP 404)"}
+{"ts":"2026-12-23T09:38:11.927Z","run":"2026-12-23-3","pid":48419,"event":"handoff","agent":"reporter","origin":"fallback"}

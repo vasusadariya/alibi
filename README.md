@@ -7,7 +7,7 @@ Built for **Night Shift** (WeMakeDevs × Sonar × Future AGI, Dec 17–23, 2026)
 - **Target repo:** [vasusadariya/radar](https://github.com/vasusadariya/radar), a real TypeScript app with 120 open SonarQube issues at the start of the official run
 - **Official run:** [`runs/2026-12-21`](runs/2026-12-21/report.md): 6 h 30 m unattended, 20 jobs, 4 merged, 16 refused by the checks, 0 crashes
 - **Pull-the-plug drill:** [`runs/drill/2026-12-20-2.md`](runs/drill/2026-12-20-2.md): killed at 3 points, 9 of 9 checks pass
-- **Demo video:** coming soon
+- **Demo video:** https://youtu.be/khAP7YmopK0
 
 ---
 
