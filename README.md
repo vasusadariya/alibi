@@ -6,7 +6,8 @@ Built for **Night Shift** (WeMakeDevs × Sonar × Future AGI, Dec 17–23, 2026)
 
 - **Target repo:** [vasusadariya/radar](https://github.com/vasusadariya/radar), a real TypeScript app with 120 open SonarQube issues at the start of the official run
 - **Official run:** [`runs/2026-12-21`](runs/2026-12-21/report.md): 6 h 30 m unattended, 20 jobs, 4 merged, 16 refused by the checks, 0 crashes
-- **Pull-the-plug drill:** [`runs/drill/2026-12-20-2.md`](runs/drill/2026-12-20-2.md): killed at 3 points, 9 of 9 checks pass
+- **Pull-the-plug drill:** [`runs/drill/2026-12-20-2.md`](runs/drill/2026-12-20-2.md): killed at 3 points, 9 of 9 checks pass. The drill recorded in the video is [`runs/drill/2026-12-23-2.md`](runs/drill/2026-12-23-2.md).
+- **Morning Report:** [`runs/2026-12-21/report.md`](runs/2026-12-21/report.md): what merged, what was refused and why, and what needs you
 - **Demo video:** https://youtu.be/khAP7YmopK0
 
 ---
@@ -29,6 +30,8 @@ A team leaves a bot running overnight only if it cannot do damage. Alibi's limit
 | **Logs are append-only** | `runs/<runId>/run.jsonl` is written once and never edited. Every log in this repo is the real output. |
 
 ## How it works
+
+**Omega runs the crew and keeps the work going, even through a pulled plug. Every code change is handed to Tirion, and nothing merges until SonarQube's quality gate passes on that exact commit.**
 
 ```mermaid
 flowchart LR
@@ -76,10 +79,27 @@ All numbers come from the committed reports. Nothing was edited.
 | [`2026-12-20-2`](runs/2026-12-20-2/report.md) | `gemini-3.5-flash-lite` | 29 m | 3 | 2 | Trial run on the free model. |
 | [`drill/2026-12-20-2`](runs/drill/2026-12-20-2.md) | `gemini-3.5-flash-lite` | — | 3 | 2 | Killed during a Tirion edit, a SonarQube gate and a saved merge intent. Each recovered in about 6 s. 9 of 9 audit checks pass. |
 | **[`2026-12-21`](runs/2026-12-21/report.md) (official)** | `gemini-3.5-flash-lite` | **6 h 30 m** | **20** | **4** | 0 crashes, 0 minutes on battery or asleep, 2 gate catches reworked. Radar's open issues went from 120 to 117. |
+| [`drill/2026-12-22`](runs/drill/2026-12-22.md) | `gemini-3.5-flash-lite` | — | 1 | 0 | **The drill found a real bug.** After the kill, the restarted crew failed with `database is locked`. Fixed in [#11](https://github.com/vasusadariya/alibi/pull/11), with a test that fails without the fix. |
+| [`drill/2026-12-23`](runs/drill/2026-12-23.md) | `gemini-3.5-flash-lite` | 17 m | 3 | 0 | After the fix: killed mid-edit, back in 6.2 s, and resumed the exact step with nothing repeated. All 3 jobs were dropped before the gate, so the gate and merge kill points were not reached. |
+| [`drill/2026-12-23-2`](runs/drill/2026-12-23-2.md) (in the video) | `gemini-3.5-flash-lite` | 16 m | 3 | 0 | Recorded live: killed mid-edit, back in 6.4 s, exact step resumed, nothing repeated. As above, the jobs were dropped before the gate. |
 
 **Why 34 merges one night and 4 the next?** Our paid model plan ended mid-week, so the official run used a free model (Gemini 3.5 Flash-Lite, 500 requests a day). It wrote much weaker witness tests. They edited source files, copied code instead of importing it, failed to typecheck, or missed deliberate breaks. **The checks refused every one of them.** That is the point: the crew's output depends on the model, but its safety doesn't.
 
 After review, only the official run's night branch was merged into Radar's `main` ([radar#61](https://github.com/vasusadariya/radar/pull/61)). Night branches from earlier test runs were closed unmerged, because they were built on an older `main`. Both repos' `main` branches pass their SonarQube gate.
+
+Shorter logs are committed as they are too: two refusals to start on battery, a drill that ended before its first kill point, and the clean shutdowns used to close interrupted nights.
+
+## The Morning Report
+
+Every night ends with a handover. Alibi's Reporter agent (Omega) writes the opening, and the code fills in every number, so the prose can't invent results. The report:
+
+- opens with one line of totals: merged, dropped, open issues before and after, and whether `main` changed
+- links the one thing that **needs you** (the night PR to review)
+- lists the riskiest merges first, with their mutation scores
+- shows every dropped or blocked job with its reason and the next step
+- admits what went wrong, like a fix whose closure SonarQube couldn't confirm
+
+→ [Read the official run's report](runs/2026-12-21/report.md). After review, that night's branch was merged into Radar as [radar#61](https://github.com/vasusadariya/radar/pull/61).
 
 ## Set up
 
